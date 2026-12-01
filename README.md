@@ -18,7 +18,42 @@ py -3.14 -m venv .venv
 .\.venv\Scripts\python.exe -m pip check
 ```
 
-`pyproject.toml`은 실행용 FastAPI 0.165.0·Uvicorn 0.55.0과 테스트용 pytest 9.2.0·httpx2 2.16.2를 구분합니다. httpx2는 FastAPI TestClient에서 사용합니다. 빌드 백엔드는 setuptools 84.2.1입니다. `constraints.txt`는 Windows의 Python 3.14에서 확인한 전이 의존성 버전을 고정합니다. 서버만 실행할 때는 설치 명령의 `".[test]"`를 `.`으로 바꿉니다.
+`pyproject.toml`은 실행용 FastAPI 0.165.0·Uvicorn 0.55.0·pydantic-settings 2.16.3과 테스트용 pytest 9.2.0·httpx2 2.16.2를 구분합니다. httpx2는 FastAPI TestClient에서 사용합니다. 빌드 백엔드는 setuptools 84.2.1입니다. `constraints.txt`는 Windows의 Python 3.14에서 확인한 전이 의존성 버전을 고정합니다. 서버만 실행할 때는 설치 명령의 `".[test]"`를 `.`으로 바꿉니다.
+
+## 환경 설정
+
+| 환경 변수 | 기본값 | 허용값 |
+| --- | --- | --- |
+| `SERVICEWATCH_ENV` | `development` | `development`, `test`, `production` |
+| `SERVICEWATCH_LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL` |
+
+FastAPI는 시작할 때 설정을 검증합니다. 우선순위는 **운영체제 환경 변수 → `.env` → 기본값**입니다. `.env`는 서버를 실행한 현재 디렉터리에서만 찾으므로 아래 명령은 저장소 루트에서 실행합니다.
+
+로컬 파일을 쓰려면 환경에 맞는 명령으로 [.env.example](.env.example)을 복사하세요. 기존 `.env`는 보존됩니다.
+
+```powershell
+if (-not (Test-Path -LiteralPath .env)) { Copy-Item -LiteralPath .env.example -Destination .env }
+```
+
+```bat
+if not exist .env copy .env.example .env
+```
+
+현재 PowerShell 세션에서 환경 변수를 지정하는 예입니다.
+
+```powershell
+$env:SERVICEWATCH_ENV = 'production'
+$env:SERVICEWATCH_LOG_LEVEL = 'WARNING'
+```
+
+Windows CMD에서는 다음과 같이 지정합니다.
+
+```bat
+set "SERVICEWATCH_ENV=production"
+set "SERVICEWATCH_LOG_LEVEL=WARNING"
+```
+
+설정값은 표의 철자와 대소문자를 그대로 사용합니다. 빈 문자열이나 허용되지 않은 값이 우선 적용되는 입력에 있으면 검증 오류를 출력하고 서버 시작이 실패합니다. 설정을 바꾼 뒤에는 서버를 다시 시작합니다. `SERVICEWATCH_LOG_LEVEL`은 현재 설정 검증에만 사용됩니다. 실제 로그 출력 수준은 그대로입니다.
 
 ## 서버 실행과 확인
 
