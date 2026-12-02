@@ -53,7 +53,14 @@ set "SERVICEWATCH_ENV=production"
 set "SERVICEWATCH_LOG_LEVEL=WARNING"
 ```
 
-설정값은 표의 철자와 대소문자를 그대로 사용합니다. 빈 문자열이나 허용되지 않은 값이 우선 적용되는 입력에 있으면 검증 오류를 출력하고 서버 시작이 실패합니다. 설정을 바꾼 뒤에는 서버를 다시 시작합니다. `SERVICEWATCH_LOG_LEVEL`은 현재 설정 검증에만 사용됩니다. 실제 로그 출력 수준은 그대로입니다.
+설정값은 표의 철자와 대소문자를 그대로 사용합니다. 빈 문자열이나 허용되지 않은 값이 우선 적용되는 입력에 있으면 검증 오류를 출력하고 서버 시작이 실패합니다. 설정을 바꾼 뒤에는 서버를 다시 시작합니다. `SERVICEWATCH_LOG_LEVEL`은 `servicewatch` 애플리케이션 로거에 적용됩니다. 기본값은 `INFO`이고 위 표의 다섯 수준을 지원합니다. 예를 들어 위 명령처럼 `WARNING`을 지정하면 시작·종료의 `INFO` 로그는 표시되지 않습니다. Uvicorn의 서버·접근 로그는 Uvicorn의 자체 설정을 따릅니다.
+
+애플리케이션 로그는 표준 오류로 출력되며 UTC 시각, 수준, 로거 이름, 메시지를 담습니다.
+
+```text
+2026-12-02T09:15:00Z INFO servicewatch Application started (env=development)
+2026-12-02T09:15:10Z INFO servicewatch Application stopped
+```
 
 ## 서버 실행과 확인
 
