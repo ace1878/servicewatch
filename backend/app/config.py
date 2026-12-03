@@ -1,6 +1,44 @@
+import re
 from typing import Literal
+from urllib.parse import parse_qsl
 
+from pydantic import PostgresDsn, SecretStr, ValidationError, ValidatorFunctionWrapHandler, field_validator
+from pydantic_core import PydanticCustomError
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+POSTGRES_SCHEMES = {"postgresql", "postgresql+psycopg", "postgresql+asyncpg"}
+
+
+def _is_postgres_url(value: str) -> bool:
+    scheme, separator, rest = value.partition("://")
+    if not separator or scheme.lower() not in POSTGRES_SCHEMES:
+        return False
+    if "#" in value or any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in value):
+        return False
+    if re.search(r"%(?![0-9a-fA-F]{2})", value):
+        return False
+
+    authority = re.split(r"[/?]", rest, maxsplit=1)[0]
+    if any(entry.rsplit("@", 1)[-1].endswith(":") for entry in authority.split(",")):
+        return False
+
+    try:
+        parsed = PostgresDsn(value)
+        if not parsed.path or parsed.path == "/":
+            return False
+        if not all(host["host"] and host["port"] != 0 for host in parsed.hosts()):
+            return False
+
+        for name, ports in parse_qsl(parsed.query or "", keep_blank_values=True):
+            if name == "port" and any(
+                not port.isascii() or not port.isdecimal() or not 1 <= int(port) <= 65535
+                for port in ports.split(",")
+            ):
+                return False
+    except ValueError:
+        return False
+    return True
 
 
 class Settings(BaseSettings):
@@ -16,3 +54,30 @@ class Settings(BaseSettings):
 
     env: Literal["development", "test", "production"] = "development"
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
+    database_url: SecretStr | None = None
+
+    @field_validator("database_url", mode="wrap")
+    @classmethod
+    def validate_database_url(
+        cls, value: object, handler: ValidatorFunctionWrapHandler
+    ) -> SecretStr | None:
+        try:
+            secret = handler(value)
+        except ValidationError:
+            pass
+        else:
+            if secret is None or _is_postgres_url(secret.get_secret_value()):
+                return secret
+
+        # hide_input_in_errors only affects display. Redact the stored error input too.
+        raise ValidationError.from_exception_data(
+            cls.__name__,
+            [{
+                "type": PydanticCustomError(
+                    "database_url", "Expected a supported PostgreSQL URL with a host and database name"
+                ),
+                "loc": (),
+                "input": "[redacted]",
+            }],
+            hide_input=True,
+        )

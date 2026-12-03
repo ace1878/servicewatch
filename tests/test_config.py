@@ -9,7 +9,7 @@ from backend.app.main import app
 
 
 def test_defaults_when_settings_sources_are_absent() -> None:
-    assert Settings().model_dump() == {"env": "development", "log_level": "INFO"}
+    assert Settings().model_dump() == {"env": "development", "log_level": "INFO", "database_url": None}
 
 
 @pytest.mark.parametrize(
@@ -54,7 +54,7 @@ def test_loads_dotenv_in_working_directory(tmp_path: Path) -> None:
         "SERVICEWATCH_ENV=test\nSERVICEWATCH_LOG_LEVEL=CRITICAL\n", encoding="utf-8"
     )
 
-    assert Settings().model_dump() == {"env": "test", "log_level": "CRITICAL"}
+    assert Settings().model_dump() == {"env": "test", "log_level": "CRITICAL", "database_url": None}
 
 
 def test_does_not_search_parent_for_dotenv(
@@ -76,7 +76,7 @@ def test_environment_takes_precedence_over_dotenv(
     )
     monkeypatch.setenv("SERVICEWATCH_ENV", "production")
 
-    assert Settings().model_dump() == {"env": "production", "log_level": "WARNING"}
+    assert Settings().model_dump() == {"env": "production", "log_level": "WARNING", "database_url": None}
 
 
 def test_invalid_dotenv_prevents_application_start(tmp_path: Path) -> None:

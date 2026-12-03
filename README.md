@@ -26,6 +26,7 @@ py -3.14 -m venv .venv
 | --- | --- | --- |
 | `SERVICEWATCH_ENV` | `development` | `development`, `test`, `production` |
 | `SERVICEWATCH_LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL` |
+| `SERVICEWATCH_DATABASE_URL` | `None` | 호스트와 데이터베이스 이름이 있는 PostgreSQL URL |
 
 FastAPI는 시작할 때 설정을 검증합니다. 우선순위는 **운영체제 환경 변수 → `.env` → 기본값**입니다. `.env`는 서버를 실행한 현재 디렉터리에서만 찾으므로 아래 명령은 저장소 루트에서 실행합니다.
 
@@ -61,6 +62,18 @@ set "SERVICEWATCH_LOG_LEVEL=WARNING"
 2026-12-02T09:15:00Z INFO servicewatch Application started (env=development)
 2026-12-02T09:15:10Z INFO servicewatch Application stopped
 ```
+
+### 데이터베이스 URL
+
+`SERVICEWATCH_DATABASE_URL`은 선택 사항이며 미설정 시 기본값은 `None`입니다. 호스트와 데이터베이스 이름이 있는 `postgresql://`, `postgresql+psycopg://`, `postgresql+asyncpg://` URL을 사용할 수 있습니다. 포트를 명시하면 1~65535 범위를 사용하세요. 빈 값이나 잘못된 값은 우선순위가 낮은 설정으로 대체되지 않고 서버 시작이 실패합니다.
+
+PowerShell에서 가상의 인증정보를 사용하는 예입니다. 로컬 `.env`에도 같은 변수 이름을 사용할 수 있으며, `.env.example`의 예시는 기본값 동작을 보존하도록 주석 처리되어 있습니다.
+
+```powershell
+$env:SERVICEWATCH_DATABASE_URL = 'postgresql://demo_user:demo_password@db.example.invalid:5432/servicewatch'
+```
+
+인증정보에 `@`, `#` 같은 예약 문자가 있으면 percent-encoding을 사용하세요. 실제 인증정보는 Git에 커밋하지 마세요. 현재는 시작 단계에서 URL 형식만 검사하며 **DB 연결이나 드라이버 호환성은 검증하지 않습니다.**
 
 ## 서버 실행과 확인
 
