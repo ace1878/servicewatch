@@ -20,6 +20,8 @@ py -3.14 -m venv .venv
 
 `pyproject.toml`은 실행용 FastAPI 0.165.0·Uvicorn 0.55.0·pydantic-settings 2.16.3과 테스트용 pytest 9.2.0·httpx2 2.16.2를 구분합니다. httpx2는 FastAPI TestClient에서 사용합니다. 빌드 백엔드는 setuptools 84.2.1입니다. `constraints.txt`는 Windows의 Python 3.14에서 확인한 전이 의존성 버전을 고정합니다. 서버만 실행할 때는 설치 명령의 `".[test]"`를 `.`으로 바꿉니다.
 
+위 설치 명령으로 데이터베이스 의존성도 함께 설치합니다. SQLAlchemy는 데이터 모델과 쿼리, Alembic은 스키마 마이그레이션, psycopg는 PostgreSQL 연결에 사용할 예정입니다. `psycopg[binary]`는 Windows용 바이너리를 함께 설치합니다.
+
 ## 환경 설정
 
 | 환경 변수 | 기본값 | 허용값 |
