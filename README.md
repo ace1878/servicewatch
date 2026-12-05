@@ -75,7 +75,11 @@ PowerShell에서 가상의 인증정보를 사용하는 예입니다. 로컬 `.e
 $env:SERVICEWATCH_DATABASE_URL = 'postgresql://demo_user:demo_password@db.example.invalid:5432/servicewatch'
 ```
 
-인증정보에 `@`, `#` 같은 예약 문자가 있으면 percent-encoding을 사용하세요. 실제 인증정보는 Git에 커밋하지 마세요. 현재는 시작 단계에서 URL 형식만 검사하며 **DB 연결이나 드라이버 호환성은 검증하지 않습니다.**
+인증정보에 `@`, `#` 같은 예약 문자가 있으면 percent-encoding을 사용하세요. 실제 인증정보는 Git에 커밋하지 마세요.
+
+`backend.app.database.create_database_engine(settings)`는 `postgresql://`과 `postgresql+psycopg://`를 비동기 psycopg 엔진으로 구성합니다. `postgresql+asyncpg://`는 설정 검증을 통과할 수 있지만 엔진 생성 단계에서는 지원하지 않습니다. URL의 호스트 위치에 여러 호스트를 직접 나열하거나 엔진 플러그인 옵션을 지정하는 형식도 지원하지 않습니다.
+
+설치 명령은 SQLAlchemy의 `asyncio` extra와 동기 코드 및 비동기 코드 사이를 연결하는 `greenlet`을 함께 설치합니다. FastAPI 시작 시에는 URL 형식만 검사합니다. 함수 호출로 엔진을 만들어도 첫 연결 요청 전까지 네트워크에 연결하지 않으며, 호출자가 `await engine.dispose()`로 엔진을 정리합니다. 실제 PostgreSQL 연결은 아직 검증하지 않았습니다.
 
 ## 서버 실행과 확인
 
