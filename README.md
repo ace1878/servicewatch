@@ -79,7 +79,7 @@ $env:SERVICEWATCH_DATABASE_URL = 'postgresql://demo_user:demo_password@db.exampl
 
 `backend.app.database.create_database_engine(settings)`는 `postgresql://`과 `postgresql+psycopg://`를 비동기 psycopg 엔진으로 구성합니다. `postgresql+asyncpg://`는 설정 검증을 통과할 수 있지만 엔진 생성 단계에서는 지원하지 않습니다. URL의 호스트 위치에 여러 호스트를 직접 나열하거나 엔진 플러그인 옵션을 지정하는 형식도 지원하지 않습니다.
 
-설치 명령은 SQLAlchemy의 `asyncio` extra와 동기 코드 및 비동기 코드 사이를 연결하는 `greenlet`을 함께 설치합니다. FastAPI 시작 시에는 URL 형식만 검사합니다. 함수 호출로 엔진을 만들어도 첫 연결 요청 전까지 네트워크에 연결하지 않으며, 호출자가 `await engine.dispose()`로 엔진을 정리합니다. 실제 PostgreSQL 연결은 아직 검증하지 않았습니다.
+설치 명령은 SQLAlchemy의 `asyncio` extra와 동기 코드 및 비동기 코드 사이를 연결하는 `greenlet`을 함께 설치합니다. FastAPI 시작 시에는 URL 형식만 검사합니다. 함수 호출로 엔진을 만들어도 첫 연결 요청 전까지 네트워크에 연결하지 않으며, 호출자가 `await engine.dispose()`로 엔진을 정리합니다. 로컬 PostgreSQL 연결 검증 절차는 아래 통합 테스트를 참고하세요.
 
 ## 서버 실행과 확인
 
@@ -102,3 +102,41 @@ curl.exe -i http://127.0.0.1:8000/health/live
 ```
 
 테스트는 FastAPI TestClient를 사용하며 실행 중인 서버 없이 동작합니다.
+
+### PostgreSQL 통합 테스트
+
+Docker Desktop의 WSL 2 Linux 엔진과 공식 `postgres:18.7` 이미지를 사용합니다. 기존 컨테이너와 충돌하지 않는지 확인하고, `127.0.0.1:15432`를 테스트 전용으로 사용하세요. 아래 PowerShell 예시는 임의 비밀번호로 SCRAM 인증을 설정하고, Windows의 프로젝트 가상환경에서 테스트를 실행합니다.
+
+```powershell
+$previousPassword = $env:POSTGRES_PASSWORD
+$previousUrl = $env:SERVICEWATCH_TEST_DATABASE_URL
+$created = $false
+try {
+    $env:POSTGRES_PASSWORD = .\.venv\Scripts\python.exe -c "import secrets; print(secrets.token_urlsafe(32))"
+    if ($LASTEXITCODE -ne 0 -or !$env:POSTGRES_PASSWORD) { throw 'Password generation failed.' }
+    docker --context desktop-linux run -d --name servicewatch-postgres-test -p 127.0.0.1:15432:5432 `
+      -e POSTGRES_DB=servicewatch_test -e POSTGRES_USER=servicewatch_test -e POSTGRES_PASSWORD `
+      -e 'POSTGRES_INITDB_ARGS=--auth-local=scram-sha-256 --auth-host=scram-sha-256' `
+      -e POSTGRES_HOST_AUTH_METHOD=scram-sha-256 postgres:18.7
+    if ($LASTEXITCODE -ne 0) { throw 'Container creation failed.' }
+    $created = $true
+    $deadline = (Get-Date).AddSeconds(45)
+    do {
+        docker --context desktop-linux exec servicewatch-postgres-test pg_isready -h 127.0.0.1 -U servicewatch_test -d servicewatch_test -t 2
+        $ready = $LASTEXITCODE -eq 0
+        if (!$ready) { Start-Sleep -Seconds 1 }
+    } until ($ready -or (Get-Date) -ge $deadline)
+    if (!$ready) { throw 'PostgreSQL did not become ready.' }
+    $env:SERVICEWATCH_TEST_DATABASE_URL = "postgresql+psycopg://servicewatch_test:$($env:POSTGRES_PASSWORD)@127.0.0.1:15432/servicewatch_test"
+    .\.venv\Scripts\python.exe -m pytest -W error tests/test_database_integration.py
+    if ($LASTEXITCODE -ne 0) { throw 'Integration tests failed.' }
+} finally {
+    if ($created) { docker --context desktop-linux stop servicewatch-postgres-test }
+    $env:POSTGRES_PASSWORD = $previousPassword
+    $env:SERVICEWATCH_TEST_DATABASE_URL = $previousUrl
+}
+```
+
+`SERVICEWATCH_TEST_DATABASE_URL`을 지정하지 않으면 통합 테스트만 건너뜁니다. 지정 시 위 로컬 주소와 테스트 계정 및 데이터베이스만 허용합니다. 테스트는 `SELECT 1`의 정수 결과, 인증 실패 및 엔진 정리를 확인합니다. Windows에서는 psycopg가 기본 Proactor 루프를 지원하지 않아 테스트에서만 별도의 Selector 루프를 사용합니다. 애플리케이션의 이벤트 루프는 기존대로 동작합니다.
+
+종료한 컨테이너는 재사용할 수 있습니다. 동일 이름으로 다시 생성하기 전에 기존 컨테이너를 확인하세요. 테스트용 인증정보는 Docker가 컨테이너 설정에 보관하므로, 컨테이너 설정을 출력하거나 공유하지 마세요.

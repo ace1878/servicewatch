@@ -1,0 +1,104 @@
+import asyncio
+import os
+import secrets
+import sys
+from collections.abc import AsyncIterator, Coroutine
+from contextlib import asynccontextmanager
+from urllib.parse import SplitResult, urlsplit
+
+import pytest
+from sqlalchemy import text
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.ext.asyncio import AsyncEngine
+
+from backend.app.config import Settings
+from backend.app.database import create_database_engine
+
+
+@pytest.fixture
+def local_database_url() -> SplitResult:
+    raw_url = os.environ.get("SERVICEWATCH_TEST_DATABASE_URL")
+    if not raw_url:
+        pytest.skip("Set SERVICEWATCH_TEST_DATABASE_URL for the local PostgreSQL integration tests.")
+    try:
+        url = urlsplit(raw_url)
+    except ValueError:
+        pytest.fail("Invalid PostgreSQL test URL.", pytrace=False)
+    if (
+        url.scheme not in {"postgresql", "postgresql+psycopg"}
+        or url.netloc.rpartition("@")[2] != "127.0.0.1:15432"
+        or url.username != "servicewatch_test"
+        or not url.password
+        or url.path != "/servicewatch_test"
+        or url.query
+        or url.fragment
+    ):
+        pytest.fail("Use the designated local test database and a URL without options.", pytrace=False)
+    return url
+
+
+@asynccontextmanager
+async def managed_engine(url: SplitResult) -> AsyncIterator[AsyncEngine]:
+    # Pin the address as well as the host so libpq defaults cannot redirect the connection.
+    dsn = url._replace(query="hostaddr=127.0.0.1&connect_timeout=5").geturl()
+    engine = create_database_engine(Settings(database_url=dsn, _env_file=None))
+    pool = engine.pool
+    try:
+        yield engine
+    finally:
+        async with asyncio.timeout(8):
+            await engine.dispose()
+        if engine.pool is pool or pool.checkedout() != 0:
+            pytest.fail("The engine pool was not disposed cleanly.", pytrace=False)
+
+
+def run_integration(check: Coroutine[None, None, None]) -> None:
+    # psycopg rejects the Windows Proactor loop. Leave the application's default alone.
+    loop_factory = asyncio.SelectorEventLoop if sys.platform == "win32" else None
+    try:
+        asyncio.run(check, loop_factory=loop_factory)
+    except Exception as error:
+        error_type = type(error).__name__
+    else:
+        return
+    # Driver errors can contain connection data. Keep the original error out of the output.
+    pytest.fail(f"PostgreSQL integration raised {error_type}.", pytrace=False)
+
+
+def test_postgresql_select_one_and_close(local_database_url: SplitResult) -> None:
+    async def check() -> None:
+        async with managed_engine(local_database_url) as engine:
+            async with asyncio.timeout(10):
+                async with engine.connect() as connection:
+                    result = await connection.scalar(text("SELECT 1"))
+                    server_version = await connection.scalar(text("SHOW server_version"))
+            if not connection.closed:
+                pytest.fail("The connection did not close after SELECT 1.", pytrace=False)
+            if type(result) is not int or result != 1:
+                pytest.fail("SELECT 1 did not return integer 1.", pytrace=False)
+        print(
+            f"SELECT 1 returned integer 1 on PostgreSQL {server_version} "
+            f"using {type(asyncio.get_running_loop()).__name__}; connection and pool closed."
+        )
+
+    run_integration(check())
+
+
+def test_postgresql_auth_failure_disposes_engine(local_database_url: SplitResult) -> None:
+    password = secrets.token_urlsafe(32)
+    invalid_url = local_database_url._replace(
+        netloc=f"servicewatch_test:{password}@127.0.0.1:15432"
+    )
+
+    async def check() -> None:
+        async with managed_engine(invalid_url) as engine:
+            try:
+                async with asyncio.timeout(10):
+                    async with engine.connect():
+                        pytest.fail("PostgreSQL accepted an invalid test password.", pytrace=False)
+            except OperationalError as error:
+                if "password authentication failed" not in str(error.orig):
+                    pytest.fail("The connection failed for a reason other than authentication.", pytrace=False)
+        print("PostgreSQL rejected the invalid password; the engine pool was disposed.")
+
+    run_integration(check())
