@@ -1,18 +1,19 @@
 import asyncio
 import os
 import secrets
-import sys
 from collections.abc import AsyncIterator, Coroutine
 from contextlib import asynccontextmanager
 from urllib.parse import SplitResult, urlsplit
 
 import pytest
-from sqlalchemy import text
+from fastapi import Request
+from sqlalchemy import event, text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from backend.app.config import Settings
-from backend.app.database import create_database_engine
+from backend.app.database import create_database_engine, get_database_session
+from backend.app.main import app, create_server_loop, lifespan
 
 
 @pytest.fixture
@@ -53,10 +54,8 @@ async def managed_engine(url: SplitResult) -> AsyncIterator[AsyncEngine]:
 
 
 def run_integration(check: Coroutine[None, None, None]) -> None:
-    # psycopg rejects the Windows Proactor loop. Leave the application's default alone.
-    loop_factory = asyncio.SelectorEventLoop if sys.platform == "win32" else None
     try:
-        asyncio.run(check, loop_factory=loop_factory)
+        asyncio.run(check, loop_factory=create_server_loop)
     except Exception as error:
         error_type = type(error).__name__
     else:
@@ -100,5 +99,42 @@ def test_postgresql_auth_failure_disposes_engine(local_database_url: SplitResult
                 if "password authentication failed" not in str(error.orig):
                     pytest.fail("The connection failed for a reason other than authentication.", pytrace=False)
         print("PostgreSQL rejected the invalid password; the engine pool was disposed.")
+
+    run_integration(check())
+
+
+def test_request_sessions_with_postgresql(
+    local_database_url: SplitResult, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dsn = local_database_url._replace(query="hostaddr=127.0.0.1&connect_timeout=5").geturl()
+    monkeypatch.setenv("SERVICEWATCH_DATABASE_URL", dsn)
+
+    async def check() -> None:
+        request = Request({"type": "http", "app": app})
+        session_scope = asynccontextmanager(get_database_session)
+        events: list[str] = []
+        async with lifespan(app):
+            engine = app.state.database_session_factory.kw["bind"]
+            pool = engine.pool
+            event.listen(engine.sync_engine, "commit", lambda connection: events.append("commit"))
+            event.listen(engine.sync_engine, "rollback", lambda connection: events.append("rollback"))
+            async with asyncio.timeout(12):
+                async with session_scope(request) as first, session_scope(request) as second:
+                    assert first is not second
+                    async with first.begin():
+                        assert await first.scalar(text("SELECT 1")) == 1
+                        assert not second.in_transaction()
+                    assert events == ["commit"]
+                    assert await second.scalar(text("SELECT 1")) == 1
+                assert events == ["commit", "rollback"]
+                with pytest.raises(RuntimeError, match="Abort request"):
+                    async with session_scope(request) as failed:
+                        assert await failed.scalar(text("SELECT 1")) == 1
+                        raise RuntimeError("Abort request")
+                assert events == ["commit", "rollback", "rollback"]
+                assert pool.checkedout() == 0
+            assert not first.in_transaction() and not second.in_transaction()
+        assert engine.pool is not pool
+        assert not hasattr(app.state, "database_session_factory")
 
     run_integration(check())

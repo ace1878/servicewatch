@@ -79,13 +79,19 @@ $env:SERVICEWATCH_DATABASE_URL = 'postgresql://demo_user:demo_password@db.exampl
 
 `backend.app.database.create_database_engine(settings)`는 `postgresql://`과 `postgresql+psycopg://`를 비동기 psycopg 엔진으로 구성합니다. `postgresql+asyncpg://`는 설정 검증을 통과할 수 있지만 엔진 생성 단계에서는 지원하지 않습니다. URL의 호스트 위치에 여러 호스트를 직접 나열하거나 엔진 플러그인 옵션을 지정하는 형식도 지원하지 않습니다.
 
-설치 명령은 SQLAlchemy의 `asyncio` extra와 동기 코드 및 비동기 코드 사이를 연결하는 `greenlet`을 함께 설치합니다. FastAPI 시작 시에는 URL 형식만 검사합니다. 함수 호출로 엔진을 만들어도 첫 연결 요청 전까지 네트워크에 연결하지 않으며, 호출자가 `await engine.dispose()`로 엔진을 정리합니다. 로컬 PostgreSQL 연결 검증 절차는 아래 통합 테스트를 참고하세요.
+설치 명령은 SQLAlchemy의 `asyncio` extra와 동기 코드 및 비동기 코드 사이를 연결하는 `greenlet`을 함께 설치합니다. FastAPI는 시작 시 URL이 설정된 경우에만 엔진과 세션 팩토리를 만들고, 종료 시 엔진을 정리합니다. 첫 DB 요청 전까지는 연결하지 않습니다. URL 미설정 상태에서도 `/health/live`는 기존대로 응답하며, DB 세션이 필요한 요청은 HTTP 503을 반환합니다.
+
+라우트의 매개변수에 `session: DatabaseSession`을 선언하면 요청마다 독립적인 세션을 받습니다. 세션은 응답을 보내기 전에 닫히고, 열린 트랜잭션은 롤백됩니다. 의존성은 자동으로 커밋하지 않습니다. 쓰기 작업은 `async with session.begin():` 안에서 실행하거나 호출 코드에서 `await session.commit()`과 필요한 롤백을 명시합니다.
 
 ## 서버 실행과 확인
 
+Windows PowerShell 또는 CMD에서는 아래 명령으로 Uvicorn에 Selector 루프를 전달합니다. psycopg는 Windows 기본 Proactor 루프에서 비동기 연결을 지원하지 않습니다.
+
 ```powershell
-.\.venv\Scripts\python.exe -m uvicorn backend.app.main:app --host 127.0.0.1 --port 8000
+.\.venv\Scripts\python.exe -m uvicorn backend.app.main:app --loop backend.app.main:create_server_loop --host 127.0.0.1 --port 8000
 ```
+
+Linux에서는 기존 실행 방식인 `python -m uvicorn backend.app.main:app --host 127.0.0.1 --port 8000`을 사용합니다.
 
 다른 터미널에서 생존 상태 API를 호출합니다.
 
@@ -137,6 +143,6 @@ try {
 }
 ```
 
-`SERVICEWATCH_TEST_DATABASE_URL`을 지정하지 않으면 통합 테스트만 건너뜁니다. 지정 시 위 로컬 주소와 테스트 계정 및 데이터베이스만 허용합니다. 테스트는 `SELECT 1`의 정수 결과, 인증 실패 및 엔진 정리를 확인합니다. Windows에서는 psycopg가 기본 Proactor 루프를 지원하지 않아 테스트에서만 별도의 Selector 루프를 사용합니다. 애플리케이션의 이벤트 루프는 기존대로 동작합니다.
+`SERVICEWATCH_TEST_DATABASE_URL`을 지정하지 않으면 통합 테스트만 건너뜁니다. 지정 시 위 로컬 주소와 테스트 계정 및 데이터베이스만 허용합니다. 테스트는 `SELECT 1`의 정수 결과, 인증 실패 및 엔진 정리를 확인합니다. 통합 테스트는 실제 PostgreSQL 세션과 트랜잭션 정리도 확인합니다. Windows에서는 서버와 통합 테스트가 동일한 Selector 루프 팩토리를 사용합니다.
 
 종료한 컨테이너는 재사용할 수 있습니다. 동일 이름으로 다시 생성하기 전에 기존 컨테이너를 확인하세요. 테스트용 인증정보는 Docker가 컨테이너 설정에 보관하므로, 컨테이너 설정을 출력하거나 공유하지 마세요.

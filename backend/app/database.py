@@ -1,8 +1,11 @@
+from collections.abc import AsyncIterator
+from typing import Annotated
 from urllib.parse import unquote
 
+from fastapi import Depends, HTTPException, Request
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 
 from backend.app.config import Settings
 
@@ -32,9 +35,41 @@ def create_database_engine(settings: Settings) -> AsyncEngine:
         # Engine plugins may run code during construction and consume URL options.
         if url.host and url.database and {"plugin", "plugins"}.isdisjoint(url.query):
             url = url.set(drivername="postgresql+psycopg", host=unquote(url.host))
-            return create_async_engine(url)
+            return create_async_engine(url, hide_parameters=True)
     except (SQLAlchemyError, ValueError, TypeError):
         pass
 
     # Raise outside the handler so the underlying exception is not chained.
     raise ValueError("SERVICEWATCH_DATABASE_URL has an unsupported structure for the psycopg engine.")
+
+
+async def dispose_database_engine(engine: AsyncEngine) -> None:
+    """Dispose the engine without surfacing raw driver errors at shutdown."""
+    try:
+        await engine.dispose()
+    except SQLAlchemyError:
+        pass
+    else:
+        return
+    raise RuntimeError("Database engine disposal failed.")
+
+
+async def get_database_session(request: Request) -> AsyncIterator[AsyncSession]:
+    """Close one session per request. Callers own transaction commits and rollbacks."""
+    factory: async_sessionmaker[AsyncSession] | None = getattr(
+        request.app.state, "database_session_factory", None
+    )
+    if factory is None:
+        raise HTTPException(status_code=503, detail="Database is not configured.")
+
+    try:
+        async with factory() as session:
+            yield session
+    except SQLAlchemyError:
+        pass
+    else:
+        return
+    raise HTTPException(status_code=503, detail="Database operation failed.")
+
+
+DatabaseSession = Annotated[AsyncSession, Depends(get_database_session, scope="function")]
