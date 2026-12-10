@@ -1,9 +1,13 @@
 import asyncio
 import os
 import secrets
+import subprocess
+import sys
+import uuid
 from collections.abc import AsyncIterator, Coroutine
 from contextlib import asynccontextmanager
-from urllib.parse import SplitResult, urlsplit
+from pathlib import Path
+from urllib.parse import SplitResult, unquote, urlsplit
 
 import pytest
 from fastapi import Request
@@ -136,5 +140,94 @@ def test_request_sessions_with_postgresql(
             assert not first.in_transaction() and not second.in_transaction()
         assert engine.pool is not pool
         assert not hasattr(app.state, "database_session_factory")
+
+    run_integration(check())
+
+
+def test_alembic_migrates_temporary_database(local_database_url: SplitResult, tmp_path: Path) -> None:
+    name = "servicewatch_migration_" + uuid.uuid4().hex
+    config = Path(__file__).resolve().parents[1] / "alembic.ini"
+    temporary_url = local_database_url._replace(path="/" + name)
+    dsn = temporary_url._replace(query="hostaddr=127.0.0.1&connect_timeout=5").geturl()
+    wrong_password = secrets.token_urlsafe(32)
+    wrong_dsn = temporary_url._replace(
+        netloc=f"servicewatch_test:{wrong_password}@127.0.0.1:15432",
+        query="hostaddr=127.0.0.1&connect_timeout=5",
+    ).geturl()
+    password = unquote(local_database_url.password or "")
+
+    async def cli(*args: str, url: str | None = dsn, error: str | None = None) -> str:
+        env = os.environ.copy()
+        env.pop("SERVICEWATCH_DATABASE_URL", None)
+        if url is not None:
+            env["SERVICEWATCH_DATABASE_URL"] = url
+        result = await asyncio.to_thread(
+            subprocess.run,
+            [sys.executable, "-W", "error", "-m", "alembic", "-c", str(config), *args],
+            cwd=tmp_path, env=env, capture_output=True, text=True, timeout=15,
+        )
+        output = result.stdout + result.stderr
+        if any(secret in output for secret in (password, wrong_password, dsn, wrong_dsn)):
+            pytest.fail("Alembic output exposed test credentials.", pytrace=False)
+        print(f"$ alembic {' '.join(args)} [exit {result.returncode}]\n{output.rstrip()}")
+        if error:
+            if result.returncode == 0 or error not in output or "Traceback" in output:
+                pytest.fail("Alembic did not fail with the expected safe diagnostic.", pytrace=False)
+        elif result.returncode:
+            pytest.fail("Alembic CLI command failed.", pytrace=False)
+        return output
+
+    async def revision_state() -> tuple[set[str], list[str]]:
+        async with managed_engine(temporary_url) as engine, engine.connect() as connection:
+            assert await connection.scalar(text("SELECT current_database()")) == name
+            tables = set((await connection.scalars(text(
+                "SELECT tablename FROM pg_catalog.pg_tables WHERE schemaname = 'public'"
+            ))).all())
+            revisions = []
+            if "alembic_version" in tables:
+                revisions = list((await connection.scalars(text("SELECT version_num FROM alembic_version"))).all())
+            print(f"Public tables: {sorted(tables)}; version rows: {revisions}")
+            return tables, revisions
+
+    async def check() -> None:
+        async with managed_engine(local_database_url) as admin, admin.connect() as connection:
+            await connection.execution_options(isolation_level="AUTOCOMMIT")
+            await connection.exec_driver_sql(f"CREATE DATABASE {name} TEMPLATE template0")
+            print(f"Created isolated database: {name}")
+            try:
+                assert "0001 (head)" in await cli("heads")
+                assert "Rev: 0001 (head)" in await cli("show", "0001")
+                assert await revision_state() == (set(), [])
+                await cli("upgrade", "head")
+                assert "0001 (head)" in await cli("current")
+                assert await revision_state() == ({"alembic_version"}, ["0001"])
+
+                await cli("downgrade", "base")
+                assert not (await cli("current")).strip()
+                tables, revisions = await revision_state()
+                assert tables <= {"alembic_version"} and not revisions
+
+                await cli("upgrade", "head")
+                assert await revision_state() == ({"alembic_version"}, ["0001"])
+                await cli("upgrade", "head")
+                assert await revision_state() == ({"alembic_version"}, ["0001"])
+
+                up = await cli("upgrade", "head", "--sql")
+                down = await cli("downgrade", "0001:base", "--sql")
+                assert "INSERT INTO alembic_version" in up and up.count("CREATE TABLE") == 1
+                assert "DELETE FROM alembic_version" in down
+                assert await revision_state() == ({"alembic_version"}, ["0001"])
+
+                await cli("current", url=None, error="Set SERVICEWATCH_DATABASE_URL")
+                invalid = urlsplit(wrong_dsn)._replace(scheme="mysql").geturl()
+                await cli("current", url=invalid, error="Invalid ServiceWatch settings")
+                await cli("current", url=wrong_dsn, error="Database migration failed")
+                print("Expected failure diagnostics contained no raw URL or password.")
+            finally:
+                await connection.exec_driver_sql(f"DROP DATABASE {name}")
+                assert await connection.scalar(
+                    text("SELECT datname FROM pg_database WHERE datname = :name"), {"name": name},
+                ) is None
+                print(f"Dropped isolated database: {name}")
 
     run_integration(check())

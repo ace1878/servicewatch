@@ -83,6 +83,23 @@ $env:SERVICEWATCH_DATABASE_URL = 'postgresql://demo_user:demo_password@db.exampl
 
 라우트의 매개변수에 `session: DatabaseSession`을 선언하면 요청마다 독립적인 세션을 받습니다. 세션은 응답을 보내기 전에 닫히고, 열린 트랜잭션은 롤백됩니다. 의존성은 자동으로 커밋하지 않습니다. 쓰기 작업은 `async with session.begin():` 안에서 실행하거나 호출 코드에서 `await session.commit()`과 필요한 롤백을 명시합니다.
 
+### ORM과 마이그레이션
+
+`backend/app/models.py`의 `Base.metadata`를 모델과 Alembic이 공유합니다. CHECK 제약조건에는 짧은 이름을 지정하면 공통 규칙이 테이블 이름을 앞에 붙입니다. `alembic.ini`는 `migrations/`를 사용합니다. 초기 리비전 `0001`은 빈 스키마의 기준점입니다. 추적용 `alembic_version`이 리비전을 기록하며 애플리케이션 테이블은 아직 없습니다.
+
+저장소 루트에서 `SERVICEWATCH_DATABASE_URL`을 마이그레이션 대상 PostgreSQL에 설정합니다. PowerShell이면 `$env:SERVICEWATCH_DATABASE_URL = $env:SERVICEWATCH_TEST_DATABASE_URL`처럼 이미 설정한 전용 테스트 URL을 사용할 수 있습니다. 일반 `postgresql://`과 `postgresql+psycopg://`을 지원합니다. Alembic은 앱의 URL 검증과 Windows Selector 루프를 사용합니다.
+
+```powershell
+.\.venv\Scripts\python.exe -m alembic heads
+.\.venv\Scripts\python.exe -m alembic current
+.\.venv\Scripts\python.exe -m alembic upgrade head
+.\.venv\Scripts\python.exe -m alembic downgrade base
+.\.venv\Scripts\python.exe -m alembic upgrade head --sql
+.\.venv\Scripts\python.exe -m alembic downgrade 0001:base --sql
+```
+
+온라인 명령은 마이그레이션 대상 DB를 변경합니다. 검증에는 아래 전용 PostgreSQL 테스트 환경을 사용하세요. `--sql`은 DB 연결 없이 SQL을 표준 출력에 쓰며, URL 검증은 온라인과 동일하게 먼저 수행합니다. 오프라인 downgrade는 `시작:종료` 리비전을 지정합니다.
+
 ## 서버 실행과 확인
 
 Windows PowerShell 또는 CMD에서는 아래 명령으로 Uvicorn에 Selector 루프를 전달합니다. psycopg는 Windows 기본 Proactor 루프에서 비동기 연결을 지원하지 않습니다.

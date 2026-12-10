@@ -3,15 +3,15 @@ from typing import Annotated
 from urllib.parse import unquote
 
 from fastapi import Depends, HTTPException, Request
-from sqlalchemy.engine import make_url
+from sqlalchemy.engine import URL, make_url
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 
 from backend.app.config import Settings
 
 
-def create_database_engine(settings: Settings) -> AsyncEngine:
-    """Build a lazy psycopg engine that the caller is responsible for disposing."""
+def get_database_url(settings: Settings) -> URL:
+    """Validate and normalize the PostgreSQL URL used by the app and Alembic."""
     secret = settings.database_url
     if secret is None:
         raise ValueError("Set SERVICEWATCH_DATABASE_URL to create a database engine.")
@@ -34,12 +34,21 @@ def create_database_engine(settings: Settings) -> AsyncEngine:
         url = make_url(raw_url, keep_blank_values=True)
         # Engine plugins may run code during construction and consume URL options.
         if url.host and url.database and {"plugin", "plugins"}.isdisjoint(url.query):
-            url = url.set(drivername="postgresql+psycopg", host=unquote(url.host))
-            return create_async_engine(url, hide_parameters=True)
+            return url.set(drivername="postgresql+psycopg", host=unquote(url.host))
     except (SQLAlchemyError, ValueError, TypeError):
         pass
 
     # Raise outside the handler so the underlying exception is not chained.
+    raise ValueError("SERVICEWATCH_DATABASE_URL has an unsupported structure for the psycopg engine.")
+
+
+def create_database_engine(settings: Settings) -> AsyncEngine:
+    """Build a lazy psycopg engine that the caller is responsible for disposing."""
+    url = get_database_url(settings)
+    try:
+        return create_async_engine(url, hide_parameters=True)
+    except (SQLAlchemyError, ValueError, TypeError):
+        pass
     raise ValueError("SERVICEWATCH_DATABASE_URL has an unsupported structure for the psycopg engine.")
 
 
