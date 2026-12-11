@@ -85,7 +85,25 @@ $env:SERVICEWATCH_DATABASE_URL = 'postgresql://demo_user:demo_password@db.exampl
 
 ### ORM과 마이그레이션
 
-`backend/app/models.py`의 `Base.metadata`를 모델과 Alembic이 공유합니다. CHECK 제약조건에는 짧은 이름을 지정하면 공통 규칙이 테이블 이름을 앞에 붙입니다. `alembic.ini`는 `migrations/`를 사용합니다. 초기 리비전 `0001`은 빈 스키마의 기준점입니다. 추적용 `alembic_version`이 리비전을 기록하며 애플리케이션 테이블은 아직 없습니다.
+`backend/app/models.py`의 `Base.metadata`를 모델과 Alembic이 공유합니다. CHECK 제약조건에는 짧은 이름을 지정하면 공통 규칙이 테이블 이름을 앞에 붙입니다. `alembic.ini`는 `migrations/`를 사용합니다.
+
+초기 리비전 `0001`은 애플리케이션 테이블이 없는 기준점입니다. `0002`부터 세 테이블을 사용하며, `alembic_version`이 적용 리비전을 기록합니다.
+
+- `monitors`는 대상 URL과 검사 설정, 현재 상태를 저장합니다. 관리 상태는 `active`, `paused`, `archived`이고 서비스 판정은 `unknown`, `up`, `down`입니다. 초기값은 `active`와 `unknown`입니다. 기본 검사 주기 60초와 최소 30초는 초기 제안값이며, 변경 시 기본값과 제약을 마이그레이션으로 조정합니다.
+- `check_results`는 검사 당시 URL·버전·설정 세대와 예정·시작·완료 시각을 기록합니다. 결과는 `success`(헤더를 받은 2xx), `failure`, `blocked`, `missed`로 구분합니다. 실패 코드는 `http_status`, `dns_error`, `connection_error`, `tls_error`, `timeout`, `header_limit`입니다. 응답 시간은 검사 시작부터 전체 응답 헤더 수신까지의 시간입니다. 2xx 성공과 HTTP 비성공 응답은 상태 코드·응답 시간·전체 경과 시간·시작 시각을 기록합니다. DNS·연결·TLS 오류의 HTTP 상태 코드와 응답 시간은 NULL이어야 합니다. 타임아웃과 헤더 제한 오류는 응답 시간을 NULL로 두고, 상태 정보를 일부 확인했다면 유효한 HTTP 상태 코드(100~599)를 기록할 수 있습니다. 모든 실패에는 시작 시각과 전체 경과 시간이 필요합니다. 차단과 누락에는 HTTP 상태 코드와 응답 시간이 없으며, 이미 시작한 검사가 누락된 경우 기존 시작 시각을 보존할 수 있습니다. 집계에는 `success` 또는 `failure`이면서 제외 사유가 NULL인 행만 사용합니다. 기록자는 중지·보관·URL 변경·설정 세대 변경으로 무효화된 결과의 제외 사유를 남겨야 합니다.
+- `incidents`는 발생 당시 URL·시각·원인과 종료 시각·사유를 독립적으로 보관합니다. 종료 시각이 NULL이면 열린 장애이며, PostgreSQL 부분 고유 인덱스가 대상당 최대 한 건을 보장합니다. 종료 사유는 `recovered`, `monitor_archived`, `url_changed`입니다. 검사 결과를 정리해도 장애 이력은 유지됩니다.
+
+한 대상에 검사와 장애 이력이 각각 여러 건 연결됩니다. 이력이 연결된 대상은 외래키로 직접 삭제를 제한합니다. 보관 기능은 후속 작업입니다. 시간은 UTC 기준의 시간대 포함 값으로 전달합니다. PostgreSQL `timestamptz`는 절대 시점을 보존하며 표시 오프셋은 세션 시간대에 따라 달라질 수 있습니다. `updated_at`은 SQLAlchemy UPDATE에서 갱신되며 직접 SQL 작성자는 값을 명시해야 합니다.
+
+URL 버전은 대상 주소의 버전을, 설정 세대는 검사 유효 범위를 구분합니다. `(monitor_id, config_generation, scheduled_at)`은 동일 예약의 중복 결과를 막습니다. 별도 URL 버전 엔티티, 버전 간 참조 무결성, 스냅샷 불변성, 실행권, 스케줄링, 판정 상태 전이, SSRF 검증, 활성 대상 수 제한과 보존 배치는 후속 범위입니다. 기록에는 승인된 URL만 넘기고 요청 인증정보·응답 본문·전체 헤더는 저장하지 않습니다.
+
+| 인덱스 키 | 목적 |
+| --- | --- |
+| 활성 대상 `next_check_at, id` | 예약 시각 탐색 및 동일 시각 정렬 |
+| 검사 `monitor_id, completed_at, id` / `completed_at, id` | 대상별 기간 조회 / 보존 기간 정리 |
+| 장애 `monitor_id, opened_at, id` / 종료 장애 `closed_at, id` | 대상별 기간 조회 / 종료 시각 기준 정리 |
+| 열린 장애 `monitor_id` 고유 인덱스 | 열린 장애 조회 및 중복 방지 |
+| 기본키 및 검사 예약 고유 키 | 행 식별 및 중복 결과 방지 |
 
 저장소 루트에서 `SERVICEWATCH_DATABASE_URL`을 마이그레이션 대상 PostgreSQL에 설정합니다. PowerShell이면 `$env:SERVICEWATCH_DATABASE_URL = $env:SERVICEWATCH_TEST_DATABASE_URL`처럼 이미 설정한 전용 테스트 URL을 사용할 수 있습니다. 일반 `postgresql://`과 `postgresql+psycopg://`을 지원합니다. Alembic은 앱의 URL 검증과 Windows Selector 루프를 사용합니다.
 
@@ -93,12 +111,14 @@ $env:SERVICEWATCH_DATABASE_URL = 'postgresql://demo_user:demo_password@db.exampl
 .\.venv\Scripts\python.exe -m alembic heads
 .\.venv\Scripts\python.exe -m alembic current
 .\.venv\Scripts\python.exe -m alembic upgrade head
+.\.venv\Scripts\python.exe -m alembic check
+.\.venv\Scripts\python.exe -m alembic downgrade 0001
 .\.venv\Scripts\python.exe -m alembic downgrade base
 .\.venv\Scripts\python.exe -m alembic upgrade head --sql
-.\.venv\Scripts\python.exe -m alembic downgrade 0001:base --sql
+.\.venv\Scripts\python.exe -m alembic downgrade 0002:base --sql
 ```
 
-온라인 명령은 마이그레이션 대상 DB를 변경합니다. 검증에는 아래 전용 PostgreSQL 테스트 환경을 사용하세요. `--sql`은 DB 연결 없이 SQL을 표준 출력에 쓰며, URL 검증은 온라인과 동일하게 먼저 수행합니다. 오프라인 downgrade는 `시작:종료` 리비전을 지정합니다.
+온라인 명령은 마이그레이션 대상 DB를 변경합니다. **`0002`를 다운그레이드하면 세 테이블과 그 데이터가 삭제됩니다.** 검증에는 아래 전용 PostgreSQL 테스트 환경을 사용하세요. `--sql`은 DB 연결 없이 SQL을 표준 출력에 쓰며, URL 검증은 온라인과 동일하게 먼저 수행합니다. 오프라인 downgrade는 `시작:종료` 리비전을 지정합니다.
 
 ## 서버 실행과 확인
 
@@ -160,6 +180,6 @@ try {
 }
 ```
 
-`SERVICEWATCH_TEST_DATABASE_URL`을 지정하지 않으면 통합 테스트만 건너뜁니다. 지정 시 위 로컬 주소와 테스트 계정 및 데이터베이스만 허용합니다. 테스트는 `SELECT 1`의 정수 결과, 인증 실패 및 엔진 정리를 확인합니다. 통합 테스트는 실제 PostgreSQL 세션과 트랜잭션 정리도 확인합니다. Windows에서는 서버와 통합 테스트가 동일한 Selector 루프 팩토리를 사용합니다.
+`SERVICEWATCH_TEST_DATABASE_URL`을 지정하지 않으면 통합 테스트만 건너뜁니다. 지정 시 위 로컬 주소와 테스트 계정 및 데이터베이스만 허용합니다. 테스트는 `SELECT 1`의 정수 결과, 인증 실패 및 엔진 정리를 확인합니다. 통합 테스트는 실제 세션과 트랜잭션 정리, DDL, DB 제약조건, `alembic check`도 확인합니다. 마이그레이션 검증은 각 실행에서 무작위 이름의 임시 DB를 생성하고 정리합니다. 테스트 사용자에게 DB 생성 권한이 필요합니다. Windows에서는 서버와 통합 테스트가 동일한 Selector 루프 팩토리를 사용합니다.
 
 종료한 컨테이너는 재사용할 수 있습니다. 동일 이름으로 다시 생성하기 전에 기존 컨테이너를 확인하세요. 테스트용 인증정보는 Docker가 컨테이너 설정에 보관하므로, 컨테이너 설정을 출력하거나 공유하지 마세요.

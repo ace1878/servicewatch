@@ -25,10 +25,10 @@ def migration_config() -> Config:
     return Config(str(ROOT / "alembic.ini"), output_buffer=StringIO(), stdout=StringIO())
 
 
-def test_orm_base_shares_empty_metadata_without_creating_an_engine() -> None:
+def test_orm_base_shares_metadata_without_creating_an_engine() -> None:
     assert issubclass(Base, DeclarativeBase)
     assert Base.metadata is Base.registry.metadata
-    assert not Base.metadata.tables
+    assert set(Base.metadata.tables) == {"monitors", "check_results", "incidents"}
     with patch("sqlalchemy.ext.asyncio.create_async_engine") as build:
         runpy.run_path(str(ROOT / "backend/app/models.py"))
     build.assert_not_called()
@@ -61,7 +61,9 @@ def test_migration_config_and_baseline(migration_config: Config) -> None:
     assert migration_config.get_main_option("sqlalchemy.url") is None
     assert Path(directory.dir).resolve() == ROOT / "migrations"
     assert Path(directory.dir, "script.py.mako").is_file()
-    assert directory.get_heads() == ["0001"]
+    assert directory.get_heads() == ["0002"]
+    head = directory.get_revision("0002")
+    assert head is not None and head.down_revision == "0001"
     revision = directory.get_revision("0001")
     assert revision is not None and revision.down_revision is None
     assert revision.module.upgrade() is None
@@ -78,7 +80,7 @@ def test_offline_uses_common_metadata_and_never_builds_engine(
         patch.object(EnvironmentContext, "configure", autospec=True, side_effect=EnvironmentContext.configure) as configure,
         patch("backend.app.database.create_database_engine") as build,
     ):
-        command.upgrade(migration_config, "head", sql=True)
+        command.upgrade(migration_config, "0001", sql=True)
     build.assert_not_called()
     assert configure.call_args.kwargs["target_metadata"] is Base.metadata
     assert configure.call_args.kwargs["dialect_name"] == "postgresql+psycopg"
