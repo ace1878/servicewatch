@@ -7,7 +7,7 @@ from alembic.config import Config
 from sqlalchemy import BigInteger, DateTime, Integer, SmallInteger, Text
 from sqlalchemy.orm import configure_mappers
 
-from backend.app.models import Base, CheckResult, Incident, Monitor
+from backend.app.models import Base, CheckResult, Incident, Monitor, MonitorURLVersion
 
 
 def test_core_models_share_metadata_and_column_types() -> None:
@@ -40,6 +40,27 @@ def test_core_models_share_metadata_and_column_types() -> None:
         assert all(table.c[name].type.timezone for name in timestamps.split())
 
 
+def test_version_metadata_and_snapshot_references() -> None:
+    table = MonitorURLVersion.__table__
+    assert table.metadata is Base.metadata
+    assert list(table.primary_key.columns.keys()) == ["monitor_id", "version"]
+    assert {col.name: type(col.type) for col in table.columns} == {
+        "monitor_id": BigInteger, "version": Integer, "url": Text, "created_at": DateTime,
+    }
+    assert all(not col.nullable for col in table.columns)
+    assert table.c.created_at.type.timezone and str(table.c.created_at.server_default.arg) == "now()"
+    for model in (Monitor, CheckResult, Incident):
+        (key,) = (fk for fk in model.__table__.foreign_key_constraints if fk.referred_table is table)
+        assert [item.column.name for item in key.elements] == ["monitor_id", "version", "url"]
+        if model is Monitor:
+            assert list(key.column_keys) == ["id", "url_version", "url"]
+            assert key.use_alter and key.deferrable and key.initially == "DEFERRED"
+            assert key.ondelete == "NO ACTION"
+        else:
+            assert list(key.column_keys) == ["monitor_id", "url_version", "url_snapshot"]
+            assert key.ondelete == "RESTRICT"
+
+
 def test_monitor_defaults_and_nullable_columns() -> None:
     monitor = Monitor.__table__
     defaults = {
@@ -60,11 +81,11 @@ def test_monitor_defaults_and_nullable_columns() -> None:
 
 def test_history_uses_restrict_and_explicit_loading() -> None:
     configure_mappers()
-    for model in (CheckResult, Incident):
-        (foreign_key,) = model.__table__.foreign_keys
+    for model in (CheckResult, Incident, MonitorURLVersion):
+        (foreign_key,) = (key for key in model.__table__.foreign_keys if key.target_fullname == "monitors.id")
         assert foreign_key.target_fullname == "monitors.id" and foreign_key.ondelete == "RESTRICT"
         assert model.monitor.property.lazy == "raise"
-    for relation in (Monitor.check_results, Monitor.incidents):
+    for relation in (Monitor.check_results, Monitor.incidents, Monitor.url_versions):
         assert relation.property.lazy == "raise" and relation.property.passive_deletes == "all"
         assert not relation.property.cascade.delete and not relation.property.cascade.delete_orphan
 

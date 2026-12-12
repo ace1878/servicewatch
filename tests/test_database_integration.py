@@ -13,13 +13,14 @@ from urllib.parse import SplitResult, unquote, urlsplit
 import pytest
 from fastapi import Request
 from sqlalchemy import delete, event, func, select, text
-from sqlalchemy.exc import IntegrityError, OperationalError
+from sqlalchemy.exc import DBAPIError, IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, async_sessionmaker
 
 from backend.app.config import Settings
 from backend.app.database import create_database_engine, get_database_session
 from backend.app.main import app, create_server_loop, lifespan
-from backend.app.models import Base, CheckResult, Incident, Monitor
+from backend.app.models import Base, CheckResult, Incident, Monitor, MonitorURLVersion
+from backend.app.repositories.monitors import MonitorRepository
 
 
 @pytest.fixture
@@ -146,7 +147,10 @@ def test_request_sessions_with_postgresql(
     run_integration(check())
 
 
-def test_alembic_migrates_temporary_database(local_database_url: SplitResult, tmp_path: Path) -> None:
+@pytest.mark.parametrize("scenario", ["valid", "conflict", "future"])
+def test_alembic_migrates_temporary_database(
+    local_database_url: SplitResult, tmp_path: Path, scenario: str,
+) -> None:
     name = "servicewatch_migration_" + uuid.uuid4().hex
     config = Path(__file__).resolve().parents[1] / "alembic.ini"
     temporary_url = local_database_url._replace(path="/" + name)
@@ -169,7 +173,7 @@ def test_alembic_migrates_temporary_database(local_database_url: SplitResult, tm
             cwd=tmp_path, env=env, capture_output=True, text=True, timeout=15,
         )
         output = result.stdout + result.stderr
-        if any(secret in output for secret in (password, wrong_password, dsn, wrong_dsn)):
+        if any(secret in output for secret in (password, wrong_password, dsn, wrong_dsn, "legacy.invalid")):
             pytest.fail("Alembic output exposed test credentials.", pytrace=False)
         print(f"$ alembic {' '.join(args)} [exit {result.returncode}]\n{output.rstrip()}")
         if error:
@@ -198,8 +202,10 @@ def test_alembic_migrates_temporary_database(local_database_url: SplitResult, tm
             print(f"Created isolated database: {name}")
             try:
                 application_tables = {"monitors", "check_results", "incidents"}
-                current_tables = application_tables | {"alembic_version"}
-                assert "0002 (head)" in await cli("heads")
+                legacy_tables = application_tables | {"alembic_version"}
+                current_tables = legacy_tables | {"monitor_url_versions"}
+                assert "0003 (head)" in await cli("heads")
+                assert "Parent: 0002" in await cli("show", "0003")
                 assert "Rev: 0001" in await cli("show", "0001")
                 assert "Parent: 0001" in await cli("show", "0002")
                 assert await revision_state() == (set(), [])
@@ -207,35 +213,84 @@ def test_alembic_migrates_temporary_database(local_database_url: SplitResult, tm
                 await cli("upgrade", "0001")
                 assert (await cli("current")).strip() == "0001"
                 assert await revision_state() == ({"alembic_version"}, ["0001"])
+                await cli("upgrade", "0002")
+                assert (await cli("current")).strip() == "0002"
+                assert await revision_state() == (legacy_tables, ["0002"])
+                async with managed_engine(temporary_url) as engine:
+                    await seed_legacy_data(engine, scenario)
+                    original = await core_rows(engine)
+
+                if scenario != "valid":
+                    await cli("upgrade", "head", error="Database migration failed")
+                    assert await revision_state() == (legacy_tables, ["0002"])
+                    async with managed_engine(temporary_url) as engine:
+                        assert await core_rows(engine) == original
+                        await assert_version_objects_absent(engine)
+                    print(f"Rejected {scenario} history safely. All original rows and 0002 preserved.")
+                    return
+
                 await cli("upgrade", "head")
-                assert "0002 (head)" in await cli("current")
-                assert await revision_state() == (current_tables, ["0002"])
+                assert "0003 (head)" in await cli("current")
+                assert await revision_state() == (current_tables, ["0003"])
                 async with managed_engine(temporary_url) as engine:
                     async with engine.connect() as data_connection:
                         await inspect_core_schema(data_connection)
-                    assert await verify_core_data(engine) == (2, 12, 3)
+                    assert await core_rows(engine) == original
+                    await verify_backfill(engine)
+                    assert await verify_core_data(engine) == (3, 13, 4)
+                    await verify_repository(engine)
+                    before_repeat = await core_rows(engine)
+                    versions = await version_rows(engine)
                 assert "No new upgrade operations detected" in await cli("check")
 
                 await cli("upgrade", "head")
                 async with managed_engine(temporary_url) as engine, engine.connect() as data_connection:
                     counts = [await data_connection.scalar(select(func.count()).select_from(model))
                               for model in (Monitor, CheckResult, Incident)]
-                    assert counts == [2, 12, 3]
+                    assert counts == [5, 13, 4]
+                    assert await core_rows(engine) == before_repeat
+                    assert await version_rows(engine) == versions
                     print(f"Repeated head preserved data | monitors, checks, incidents = {counts}")
+
+                await cli("downgrade", "0002")
+                assert await revision_state() == (legacy_tables, ["0002"])
+                async with managed_engine(temporary_url) as engine:
+                    await assert_version_objects_absent(engine)
+                    assert await core_rows(engine) == before_repeat
+                await cli("upgrade", "head")
+                assert await revision_state() == (current_tables, ["0003"])
+                async with managed_engine(temporary_url) as engine:
+                    assert await core_rows(engine) == before_repeat
+                    await verify_backfill(engine)
+                print("Downgrade 0002 and re-upgrade preserved every core row.")
 
                 await cli("downgrade", "0001")
                 assert (await cli("current")).strip() == "0001"
                 assert await revision_state() == ({"alembic_version"}, ["0001"])
                 await cli("upgrade", "head")
-                assert await revision_state() == (current_tables, ["0002"])
+                assert await revision_state() == (current_tables, ["0003"])
                 await cli("downgrade", "base")
                 assert not (await cli("current")).strip()
                 tables, revisions = await revision_state()
                 assert tables <= {"alembic_version"} and not revisions
 
                 up = await cli("upgrade", "head", "--sql")
-                down = await cli("downgrade", "0002:base", "--sql")
-                assert up.count("CREATE TABLE") == 4 and "WHERE closed_at IS NULL" in up
+                partial = await cli("downgrade", "0003:0002", "--sql")
+                down = await cli("downgrade", "0003:base", "--sql")
+                assert up.count("CREATE TABLE") == 5 and "WHERE closed_at IS NULL" in up
+                for fragment in (
+                    "CREATE TABLE monitor_url_versions", "LOCK TABLE monitors", "FROM check_results",
+                    "FROM incidents", "INSERT INTO monitor_url_versions", "DEFERRABLE INITIALLY DEFERRED",
+                    "CREATE TRIGGER url_versions_append_only", "Conflicting or future URL version",
+                ):
+                    assert fragment in up
+                for fk in ("fk_monitors_current_url", "fk_check_results_url", "fk_incidents_url"):
+                    assert f"ADD CONSTRAINT {fk}" in up and f"DROP CONSTRAINT {fk}" in partial
+                for sql in (partial, down):
+                    assert "DROP TRIGGER url_versions_append_only" in sql
+                    assert "DROP FUNCTION reject_url_version_change()" in sql
+                    assert "DROP TABLE monitor_url_versions;" in sql
+                assert partial.count("DROP TABLE") == 1
                 for table in application_tables:
                     assert f"CREATE TABLE {table} (" in up and f"DROP TABLE {table};" in down
                 assert down.index("DROP TABLE incidents;") < down.index("DROP TABLE check_results;") < down.index("DROP TABLE monitors;")
@@ -257,12 +312,166 @@ def test_alembic_migrates_temporary_database(local_database_url: SplitResult, tm
     run_integration(check())
 
 
+async def seed_legacy_data(engine: AsyncEngine, scenario: str) -> None:
+    async with engine.begin() as conn:
+        monitor_id = await conn.scalar(text("""
+            INSERT INTO monitors (name, url, url_version, config_generation, status)
+            VALUES ('Legacy', 'https://legacy.invalid/current', 4, 8, 'down') RETURNING id
+        """))
+        await conn.execute(text("""
+            INSERT INTO check_results
+                (monitor_id, url_version, url_snapshot, config_generation, scheduled_at, completed_at, result)
+            VALUES (:id, 1, 'https://legacy.invalid/check', 1, now(), now(), 'missed')
+        """), {"id": monitor_id})
+        version = {"valid": 2, "conflict": 1, "future": 5}[scenario]
+        await conn.execute(text("""
+            INSERT INTO incidents (monitor_id, url_version, url_snapshot, opened_at, cause)
+            VALUES (:id, :version, 'https://legacy.invalid/incident', now(), 'timeout')
+        """), {"id": monitor_id, "version": version})
+    print(f"Seeded 0002 fixture {scenario}: current=4, check=1, incident={version}.")
+
+
+async def core_rows(engine: AsyncEngine) -> dict[str, list]:
+    async with engine.connect() as conn:
+        return {
+            table: (await conn.exec_driver_sql(f"SELECT * FROM {table} ORDER BY id")).all()
+            for table in ("monitors", "check_results", "incidents")
+        }
+
+
+async def version_rows(engine: AsyncEngine) -> list:
+    async with engine.connect() as conn:
+        return (await conn.execute(
+            select(MonitorURLVersion).order_by(MonitorURLVersion.monitor_id, MonitorURLVersion.version)
+        )).all()
+
+
+async def assert_version_objects_absent(engine: AsyncEngine) -> None:
+    async with engine.connect() as conn:
+        assert await conn.scalar(text("SELECT to_regclass('public.monitor_url_versions')")) is None
+        assert await conn.scalar(text("SELECT to_regprocedure('public.reject_url_version_change()')")) is None
+        assert await conn.scalar(text("""
+            SELECT count(*) FROM pg_constraint
+            WHERE conname IN ('fk_monitors_current_url', 'fk_check_results_url', 'fk_incidents_url')
+        """)) == 0
+
+
+async def verify_backfill(engine: AsyncEngine) -> None:
+    async with engine.connect() as conn:
+        rows = await conn.execute(text("""
+            SELECT v.version, v.url FROM monitor_url_versions AS v
+            JOIN monitors AS m ON m.id = v.monitor_id WHERE m.name = 'Legacy' ORDER BY v.version
+        """))
+        assert rows.all() == [
+            (1, "https://legacy.invalid/check"), (2, "https://legacy.invalid/incident"),
+            (4, "https://legacy.invalid/current"),
+        ]
+    print("Backfill verified: exact snapshots from all three sources, versions 1, 2, 4 only.")
+
+
+async def verify_repository(engine: AsyncEngine) -> None:
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    url = "https://repository.invalid/first"
+    async with sessions() as session:
+        repository = MonitorRepository(session)
+        pending = await repository.create("Rollback", url)
+        pending_id = pending.id
+        assert await repository.get_url_version(pending_id, 1) is not None
+        async with sessions() as observer:
+            assert await observer.get(Monitor, pending_id) is None
+        await session.rollback()
+        assert await repository.get_by_id(pending_id) is None
+        assert await repository.get_url_version(pending_id, 1) is None
+        assert await repository.get_for_update(pending_id) is None
+
+        active = await repository.create("Visible", url, 90)
+        archived = await repository.create("Archived", url)
+        archived.lifecycle = "archived"
+        await session.commit()
+        print("Repository flushes are caller-owned: rollback removed both rows; caller commit succeeded.")
+
+    async with sessions() as session, session.begin():
+        repository = MonitorRepository(session)
+        stored = await repository.get_by_id(active.id)
+        assert stored is not None and stored.interval_seconds == 90
+        assert (stored.url_version, stored.config_generation) == (1, 1)
+        first = await repository.get_url_version(active.id, 1)
+        assert first is not None and first.url == stored.url == url and first.created_at.utcoffset() is not None
+        assert (await repository.get_by_id(archived.id)).lifecycle == "archived"
+        visible = [row.id for row in await repository.list_monitors()]
+        assert len(visible) == 4 and visible == sorted(visible) and visible[-1] == active.id
+        assert [row.id for row in await repository.list_monitors(include_archived=True, limit=100)] == [
+            *visible, archived.id,
+        ]
+        assert [row.id for row in await repository.list_monitors(limit=1, offset=1)] == visible[1:2]
+        assert await repository.list_monitors(offset=5) == []
+        assert await repository.get_url_version(active.id, 2) is None
+
+        legacy = visible[0]
+        session.add(MonitorURLVersion(monitor_id=legacy, version=5, url="https://legacy.invalid/check"))
+        await session.flush()
+        history = await repository.list_url_versions(legacy)
+        assert [row.version for row in history] == [1, 2, 4, 5]
+        assert history[0].url == history[-1].url
+        assert await repository.list_url_versions(legacy, limit=1, offset=2) == [history[2]]
+        assert await repository.get_url_version(legacy, 3) is None
+        assert await session.scalar(select(CheckResult.url_snapshot).where(CheckResult.monitor_id == legacy)) == history[0].url
+        assert await session.scalar(select(Incident.url_snapshot).where(Incident.monitor_id == legacy)) == history[1].url
+        print("Committed rows, archived access, stable pagination, URL reuse and independent histories verified.")
+
+        for operation, state, constraint in (
+            ("INSERT INTO monitor_url_versions (monitor_id, version, url) VALUES (:id, 1, 'duplicate')",
+             "23505", "pk_monitor_url_versions"),
+            ("INSERT INTO monitor_url_versions (monitor_id, version, url) VALUES (:id, 0, 'bad')",
+             "23514", "ck_monitor_url_versions_positive_version"),
+            ("INSERT INTO monitor_url_versions (monitor_id, version, url) VALUES (:id, 2, '')",
+             "23514", "ck_monitor_url_versions_url_not_blank"),
+            ("UPDATE monitor_url_versions SET url = 'changed' WHERE monitor_id = :id",
+             "23514", "url_versions_append_only"),
+            ("UPDATE monitor_url_versions SET version = 2 WHERE monitor_id = :id",
+             "23514", "url_versions_append_only"),
+            ("DELETE FROM monitor_url_versions WHERE monitor_id = :id",
+             "23514", "url_versions_append_only"),
+        ):
+            with pytest.raises(IntegrityError) as caught:
+                async with session.begin_nested():
+                    await session.execute(text(operation), {"id": active.id})
+            error = caught.value.orig
+            assert (error.sqlstate, error.diag.constraint_name) == (state, constraint)
+            print(f"Version {operation.split()[0]} rejected | SQLSTATE {state} | {constraint}")
+
+    for version, value in ((1, "https://wrong.invalid"), (99, url), (2, history[1].url)):
+        async with sessions() as session:
+            target = await session.get(Monitor, active.id)
+            target.url_version, target.url = version, value
+            await session.flush()
+            with pytest.raises(IntegrityError) as caught:
+                await session.commit()
+            error = caught.value.orig
+            assert (error.sqlstate, error.diag.constraint_name) == ("23503", "fk_monitors_current_url")
+            await session.rollback()
+            print(f"Deferred monitor FK: flush succeeded, commit rejected version {version} (23503).")
+
+    async with sessions() as owner, sessions() as contender:
+        locked = await MonitorRepository(owner).get_for_update(active.id)
+        assert locked is not None and (locked.url_version, locked.url) == (1, url)
+        await contender.execute(text("SET LOCAL lock_timeout = '300ms'"))
+        with pytest.raises(DBAPIError) as blocked:
+            await MonitorRepository(contender).get_for_update(active.id)
+        assert blocked.value.orig.sqlstate == "55P03"
+        await contender.rollback()
+        await owner.commit()
+        await contender.execute(text("SET LOCAL lock_timeout = '300ms'"))
+        assert await MonitorRepository(contender).get_for_update(active.id) is not None
+        print("FOR UPDATE: independent session timed out (55P03); acquired after owner commit.")
+
+
 async def inspect_core_schema(connection: AsyncConnection) -> None:
     columns = await connection.execute(text("""
         SELECT table_name, column_name, data_type, is_nullable,
                column_default, is_identity, identity_generation
         FROM information_schema.columns
-        WHERE table_schema = 'public' AND table_name IN ('monitors', 'check_results', 'incidents')
+        WHERE table_schema = 'public' AND table_name IN ('monitors', 'check_results', 'incidents', 'monitor_url_versions')
         ORDER BY table_name, ordinal_position
     """))
     actual_columns = {(row.table_name, row.column_name): row for row in columns}
@@ -287,7 +496,7 @@ async def inspect_core_schema(connection: AsyncConnection) -> None:
         FROM pg_constraint AS c
         JOIN pg_class AS rel ON rel.oid = c.conrelid
         JOIN pg_namespace AS ns ON ns.oid = rel.relnamespace
-        WHERE ns.nspname = 'public' AND rel.relname IN ('monitors', 'check_results', 'incidents')
+        WHERE ns.nspname = 'public' AND rel.relname IN ('monitors', 'check_results', 'incidents', 'monitor_url_versions')
               AND c.contype IN ('p', 'f', 'u', 'c')
         ORDER BY rel.relname, c.conname
     """))
@@ -296,20 +505,23 @@ async def inspect_core_schema(connection: AsyncConnection) -> None:
         c.name for table in Base.metadata.tables.values() for c in table.constraints
     }
     for name, definition in actual_constraints.items():
-        if name.startswith("fk_"):
+        if name == "fk_monitors_current_url":
+            assert "DEFERRABLE INITIALLY DEFERRED" in definition
+        elif name.startswith("fk_"):
             assert "ON DELETE RESTRICT" in definition
         print(f"CONSTRAINT | {name} | {definition}")
 
     indexes = await connection.execute(text("""
         SELECT indexname, indexdef
         FROM pg_indexes
-        WHERE schemaname = 'public' AND tablename IN ('monitors', 'check_results', 'incidents')
+        WHERE schemaname = 'public' AND tablename IN ('monitors', 'check_results', 'incidents', 'monitor_url_versions')
         ORDER BY indexname
     """))
     definitions = {name: definition for name, definition in indexes}
     assert definitions.keys() == (
         {idx.name for table in Base.metadata.tables.values() for idx in table.indexes}
         | {"pk_monitors", "pk_check_results", "pk_incidents", "uq_check_results_monitor_id_config_generation_scheduled_at"}
+        | {"pk_monitor_url_versions", "uq_monitor_url_versions_monitor_id_version_url"}
     )
     assert "CREATE UNIQUE INDEX" in definitions["uq_incidents_open_monitor"]
     assert "closed_at IS NULL" in definitions["uq_incidents_open_monitor"]
@@ -341,10 +553,9 @@ async def verify_core_data(engine: AsyncEngine) -> tuple[int, int, int]:
             case = f"{label} | " if label else ""
             print(f"REJECTED | {case}SQLSTATE {state} | {constraint} | session usable after rollback")
 
-        monitor = Monitor(name="Primary", url=url)
-        other = Monitor(name="Primary", url=url)
-        session.add_all([monitor, other])
-        await session.flush()
+        repository = MonitorRepository(session)
+        monitor = await repository.create("Primary", url)
+        other = await repository.create("Primary", url)
         assert (monitor.interval_seconds, monitor.lifecycle, monitor.status) == (60, "active", "unknown")
         assert (monitor.url_version, monitor.config_generation) == (1, 1)
         assert (monitor.consecutive_successes, monitor.consecutive_failures) == (0, 0)
@@ -410,7 +621,7 @@ async def verify_core_data(engine: AsyncEngine) -> tuple[int, int, int]:
                 CheckResult.result, CheckResult.failure_reason, CheckResult.http_status,
                 CheckResult.response_time_ms, CheckResult.elapsed_ms, CheckResult.started_at,
                 CheckResult.exclusion_reason,
-            ).order_by(CheckResult.id)
+            ).where(CheckResult.monitor_id == monitor.id).order_by(CheckResult.id)
         )).all()
         assert len(stored) == len(cases)
         for (label, row), persisted in zip(cases, stored, strict=True):
@@ -424,7 +635,7 @@ async def verify_core_data(engine: AsyncEngine) -> tuple[int, int, int]:
         eligible = await session.scalars(
             select(CheckResult.result).where(
                 CheckResult.result.in_(("success", "failure")), CheckResult.exclusion_reason.is_(None),
-            ).order_by(CheckResult.id)
+            ).where(CheckResult.monitor_id == monitor.id).order_by(CheckResult.id)
         )
         assert list(eligible) == ["failure", "failure", "success", *["failure"] * 6]
         await session.execute(text("SET LOCAL TIME ZONE 'America/New_York'"))
@@ -469,6 +680,14 @@ async def verify_core_data(engine: AsyncEngine) -> tuple[int, int, int]:
                       "opened_at": local_time, "cause": "timeout"}
             values.update(override)
             return Incident(**values)
+
+        for version, snapshot in ((1, "https://wrong.invalid"), (99, url), (2, "https://legacy.invalid/incident")):
+            await rejected(
+                result_at(30, url_version=version, url_snapshot=snapshot), "fk_check_results_url", "23503",
+            )
+            await rejected(
+                incident(monitor.id, url_version=version, url_snapshot=snapshot), "fk_incidents_url", "23503",
+            )
 
         first, second = incident(monitor.id), incident(other.id)
         session.add_all([first, second])

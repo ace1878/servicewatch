@@ -28,7 +28,7 @@ def migration_config() -> Config:
 def test_orm_base_shares_metadata_without_creating_an_engine() -> None:
     assert issubclass(Base, DeclarativeBase)
     assert Base.metadata is Base.registry.metadata
-    assert set(Base.metadata.tables) == {"monitors", "check_results", "incidents"}
+    assert set(Base.metadata.tables) == {"monitors", "check_results", "incidents", "monitor_url_versions"}
     with patch("sqlalchemy.ext.asyncio.create_async_engine") as build:
         runpy.run_path(str(ROOT / "backend/app/models.py"))
     build.assert_not_called()
@@ -61,9 +61,11 @@ def test_migration_config_and_baseline(migration_config: Config) -> None:
     assert migration_config.get_main_option("sqlalchemy.url") is None
     assert Path(directory.dir).resolve() == ROOT / "migrations"
     assert Path(directory.dir, "script.py.mako").is_file()
-    assert directory.get_heads() == ["0002"]
-    head = directory.get_revision("0002")
-    assert head is not None and head.down_revision == "0001"
+    assert directory.get_heads() == ["0003"]
+    head = directory.get_revision("0003")
+    assert head is not None and head.down_revision == "0002"
+    core = directory.get_revision("0002")
+    assert core is not None and core.down_revision == "0001"
     revision = directory.get_revision("0001")
     assert revision is not None and revision.down_revision is None
     assert revision.module.upgrade() is None

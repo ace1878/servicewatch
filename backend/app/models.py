@@ -5,6 +5,7 @@ from sqlalchemy import (
     CheckConstraint,
     DateTime,
     ForeignKey,
+    ForeignKeyConstraint,
     Identity,
     Index,
     Integer,
@@ -38,6 +39,12 @@ _FAILURE_REASONS = "('http_status', 'dns_error', 'connection_error', 'tls_error'
 class Monitor(Base):
     __tablename__ = "monitors"
     __table_args__ = (
+        ForeignKeyConstraint(
+            ["id", "url_version", "url"],
+            ["monitor_url_versions.monitor_id", "monitor_url_versions.version", "monitor_url_versions.url"],
+            name="fk_monitors_current_url", ondelete="NO ACTION",
+            deferrable=True, initially="DEFERRED", use_alter=True,
+        ),
         CheckConstraint("btrim(name) <> ''", name="name_not_blank"),
         CheckConstraint("btrim(url) <> ''", name="url_not_blank"),
         CheckConstraint("interval_seconds >= 30", name="min_interval"),
@@ -72,6 +79,10 @@ class Monitor(Base):
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now(),
     )
 
+    url_versions: Mapped[list["MonitorURLVersion"]] = relationship(
+        back_populates="monitor", foreign_keys="MonitorURLVersion.monitor_id",
+        lazy="raise", passive_deletes="all",
+    )
     check_results: Mapped[list["CheckResult"]] = relationship(
         back_populates="monitor", lazy="raise", passive_deletes="all",
     )
@@ -80,9 +91,34 @@ class Monitor(Base):
     )
 
 
+class MonitorURLVersion(Base):
+    __tablename__ = "monitor_url_versions"
+    __table_args__ = (
+        CheckConstraint("version > 0", name="positive_version"),
+        CheckConstraint("btrim(url) <> ''", name="url_not_blank"),
+        UniqueConstraint("monitor_id", "version", "url"),
+    )
+
+    monitor_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("monitors.id", ondelete="RESTRICT"), primary_key=True,
+    )
+    version: Mapped[int] = mapped_column(Integer, primary_key=True)
+    url: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    monitor: Mapped[Monitor] = relationship(
+        back_populates="url_versions", foreign_keys=[monitor_id], lazy="raise",
+    )
+
+
 class CheckResult(Base):
     __tablename__ = "check_results"
     __table_args__ = (
+        ForeignKeyConstraint(
+            ["monitor_id", "url_version", "url_snapshot"],
+            ["monitor_url_versions.monitor_id", "monitor_url_versions.version", "monitor_url_versions.url"],
+            name="fk_check_results_url", ondelete="RESTRICT",
+        ),
         UniqueConstraint("monitor_id", "config_generation", "scheduled_at"),
         CheckConstraint("url_version > 0 AND config_generation > 0", name="positive_versions"),
         CheckConstraint("btrim(url_snapshot) <> ''", name="url_snapshot_not_blank"),
@@ -140,6 +176,11 @@ class CheckResult(Base):
 class Incident(Base):
     __tablename__ = "incidents"
     __table_args__ = (
+        ForeignKeyConstraint(
+            ["monitor_id", "url_version", "url_snapshot"],
+            ["monitor_url_versions.monitor_id", "monitor_url_versions.version", "monitor_url_versions.url"],
+            name="fk_incidents_url", ondelete="RESTRICT",
+        ),
         CheckConstraint("url_version > 0", name="positive_url_version"),
         CheckConstraint("btrim(url_snapshot) <> ''", name="url_snapshot_not_blank"),
         CheckConstraint(f"cause IN {_FAILURE_REASONS}", name="cause"),
