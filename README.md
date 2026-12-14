@@ -107,26 +107,34 @@ URL 버전은 대상 주소의 버전을, 설정 세대는 검사 유효 범위�
 | 열린 장애 `monitor_id` 고유 인덱스 | 열린 장애 조회 및 중복 방지 |
 | 기본키 및 검사 예약 고유 키 | 행 식별 및 중복 결과 방지 |
 
-### 대상 저장소와 트랜잭션
+### 저장소와 대상 서비스
 
-호출자가 승인한 URL과 요청별 `AsyncSession`을 전달합니다. `MonitorRepository`는 대상과 첫 URL 버전을 차례로 flush합니다. 현재 URL 외래키는 두 행이 모두 생성된 뒤 커밋 시점에 검사합니다. 호출자가 트랜잭션을 커밋하거나 롤백합니다.
+`MonitorService`는 대상 생성·조회·목록과 URL 변경을 담당합니다. 호출자가 승인한 주소와 같은 트랜잭션의 `AsyncSession`을 넘깁니다. 저장소는 조회·저장·잠금과 flush를 수행합니다. 호출자가 커밋과 롤백을 책임지므로 예외는 `session.begin()` 밖에서 처리하세요.
 
 ```python
-from backend.app.repositories.monitors import MonitorRepository
+from backend.app.services.monitors import MonitorService
 
 async with session.begin():
-    repository = MonitorRepository(session)
-    monitor = await repository.create("Status", approved_url, interval_seconds=60)
-    first = await repository.get_url_version(monitor.id, 1)
+    monitor = await MonitorService(session).create("Status", approved_url)
+
+async with session.begin():
+    changed = await MonitorService(session).change_url(monitor.id, new_approved_url)
 ```
 
-`get_by_id`는 보관된 대상도 조회합니다. `list_monitors`는 ID 오름차순이며 보관 대상은 `include_archived=True`로 포함합니다. `list_url_versions`는 대상별 버전 오름차순입니다. 두 목록의 초기 한도는 기본 50건, 최대 100건이며 offset은 0부터입니다. API 정책은 추후 확정합니다. `get_for_update`는 트랜잭션 종료까지 대상 행을 잠급니다. 외부 요청 전에 잠금을 해제하세요.
+- `MonitorRepository`는 대상과 첫 URL 버전을 함께 저장합니다. 현재 주소 참조는 커밋 시 검사합니다. ID로는 보관 대상도 조회하며, ID 오름차순 목록은 `include_archived=True`일 때만 보관 대상을 포함합니다. 버전 이력은 번호 오름차순입니다.
+- `CheckResultRepository`는 검사 결과를 저장하고 ID·예약 키로 조회합니다. 중복은 DB 오류로 전달합니다. 차단·누락·집계 제외 결과도 조회되며 저장만으로 대상 판정이 바뀌지 않습니다.
+- `IncidentRepository`는 장애를 저장하고 ID·열린 장애를 조회하며 열린 장애만 한 번 종료합니다. 장애 쓰기 전 대상 행부터 잠급니다.
+- 두 이력의 `list_for_monitor`는 대상별로 URL 버전과 시간대가 지정된 기간 `[start, end)`을 선택할 수 있습니다. 검사 완료 시각과 장애 시작 시각을 각각 기준으로 최신순, 동률이면 ID 내림차순입니다. 기간과 겹치는 장애 구간 집계는 지원하지 않습니다. 모든 목록은 기본 50건, 최대 100건이며 offset은 0부터입니다.
 
-URL 승인·DNS·SSRF 검증은 상위 계층에서 수행해야 합니다. 중지·재개나 주기 변경으로도 설정 세대가 바뀔 수 있습니다. 주소 변경 시 버전 추가, 대상과 설정 세대 갱신, 판정·연속 횟수 초기화, 열린 장애 종료와 늦은 결과 무효화는 향후 Service 계층에서 함께 처리합니다.
+URL 변경은 대상 행을 잠근 뒤 최신 상태를 읽습니다. 보관 대상은 거부하고 동일 문자열이면 그대로 반환합니다. 실제 변경 시 현재 번호와 저장된 최대 번호 중 큰 값에 1을 더해 새 버전을 추가합니다. 설정 세대는 별도로 1 증가합니다. 판정은 `unknown`, 연속 횟수는 0, 최근 유효 검사 시각은 NULL로 초기화합니다. 관리 상태는 유지하며 다음 예약은 활성 대상이면 변경 시각, 중지 대상이면 NULL입니다. 같은 UTC 시각에 열린 장애를 `url_changed`로 종료하고 복구 알림은 보내지 않습니다. 과거 URL·검사·종료 장애는 보존합니다.
+
+URL 승인·DNS·SSRF 검증은 상위 계층의 후속 작업입니다. 잠금 중 외부 요청을 하지 마세요. 실제 예약 실행과 늦은 검사 결과의 실행권·설정 세대 검증 및 집계 제외 처리는 아직 구현하지 않았습니다.
 
 ### 리비전 적용과 복구
 
 `0003`은 기존 세 테이블의 쓰기를 잠그고 현재 주소와 검사·장애 스냅샷에서 확인된 버전만 옮깁니다. 누락된 번호는 비워 두며, 이관한 행의 생성 시각은 이관 시각입니다. 같은 대상·버전에 다른 주소가 있거나 과거 버전이 현재보다 높으면 전체 이관을 중단합니다. **`downgrade 0002`는 기존 세 테이블과 데이터를 유지하지만 URL 버전 테이블에만 있던 이력과 생성 시각은 사라집니다.**
+
+복합 인덱스를 고려해 URL 저장 한도를 **UTF-8 기준 2048바이트**로 정했습니다. PostgreSQL UTF8과 8 KiB 페이지 기준의 초기 정책입니다. `0004`는 버전 테이블 쓰기를 잠그고 기존 값을 검사합니다. 한도 초과 시 데이터 수정 없이 중단하며, 통과하면 DB에 길이 제약을 추가합니다. `downgrade 0003`은 이 제약만 제거하고 버전 데이터·외래키·보호 트리거를 유지합니다.
 
 저장소 루트에서 `SERVICEWATCH_DATABASE_URL`을 마이그레이션 대상 PostgreSQL에 설정합니다. PowerShell이면 `$env:SERVICEWATCH_DATABASE_URL = $env:SERVICEWATCH_TEST_DATABASE_URL`처럼 이미 설정한 전용 테스트 URL을 사용할 수 있습니다. 일반 `postgresql://`과 `postgresql+psycopg://`을 지원합니다. Alembic은 앱의 URL 검증과 Windows Selector 루프를 사용합니다.
 
@@ -135,12 +143,14 @@ URL 승인·DNS·SSRF 검증은 상위 계층에서 수행해야 합니다. 중�
 .\.venv\Scripts\python.exe -m alembic current
 .\.venv\Scripts\python.exe -m alembic upgrade head
 .\.venv\Scripts\python.exe -m alembic check
+.\.venv\Scripts\python.exe -m alembic downgrade 0003
 .\.venv\Scripts\python.exe -m alembic downgrade 0002
 .\.venv\Scripts\python.exe -m alembic downgrade 0001
 .\.venv\Scripts\python.exe -m alembic downgrade base
 .\.venv\Scripts\python.exe -m alembic upgrade head --sql
-.\.venv\Scripts\python.exe -m alembic downgrade 0003:0002 --sql
-.\.venv\Scripts\python.exe -m alembic downgrade 0003:base --sql
+.\.venv\Scripts\python.exe -m alembic downgrade 0004:0003 --sql
+.\.venv\Scripts\python.exe -m alembic downgrade 0004:0002 --sql
+.\.venv\Scripts\python.exe -m alembic downgrade 0004:base --sql
 ```
 
 온라인 명령은 마이그레이션 대상 DB를 변경합니다. **`0002`를 다운그레이드하면 세 테이블과 그 데이터가 삭제됩니다.** 검증에는 아래 전용 PostgreSQL 테스트 환경을 사용하세요. `--sql`은 DB 연결 없이 SQL을 표준 출력에 쓰며, URL 검증은 온라인과 동일하게 먼저 수행합니다. 오프라인 downgrade는 `시작:종료` 리비전을 지정합니다.
@@ -205,6 +215,6 @@ try {
 }
 ```
 
-`SERVICEWATCH_TEST_DATABASE_URL`을 지정하지 않으면 통합 테스트만 건너뜁니다. 지정 시 위 로컬 주소와 테스트 계정 및 데이터베이스만 허용합니다. 테스트는 `SELECT 1`의 정수 결과, 인증 실패 및 엔진 정리를 확인합니다. 통합 테스트는 실제 세션과 트랜잭션 정리, DDL, DB 제약조건, `alembic check`도 확인합니다. 마이그레이션 검증은 정상 이관·충돌·미래 버전마다 별도의 임시 DB를 생성하고 정리합니다. 두 URL 형식으로 각각 실행하여 행 잠금, 트랜잭션, 이력 보존과 충돌 시 롤백을 확인하세요. 테스트 사용자에게 DB 생성 권한이 필요합니다. Windows에서는 서버와 통합 테스트가 동일한 Selector 루프 팩토리를 사용합니다.
+`SERVICEWATCH_TEST_DATABASE_URL`을 지정하지 않으면 통합 테스트만 건너뜁니다. 지정 시 위 로컬 주소와 테스트 계정 및 데이터베이스만 허용합니다. 테스트는 `SELECT 1`의 정수 결과, 인증 실패 및 엔진 정리를 확인합니다. 통합 테스트는 실제 세션과 트랜잭션 정리, DDL, DB 제약조건, `alembic check`도 확인합니다. 마이그레이션 검증은 정상 이관·충돌·미래 버전·길이 초과 사례마다 별도의 임시 DB를 생성하고 정리합니다. 두 URL 형식으로 각각 실행하여 행 잠금, 트랜잭션, 이력 보존과 충돌 시 롤백을 확인하세요. 테스트 사용자에게 DB 생성 권한이 필요합니다. Windows에서는 서버와 통합 테스트가 동일한 Selector 루프 팩토리를 사용합니다.
 
 종료한 컨테이너는 재사용할 수 있습니다. 동일 이름으로 다시 생성하기 전에 기존 컨테이너를 확인하세요. 테스트용 인증정보는 Docker가 컨테이너 설정에 보관하므로, 컨테이너 설정을 출력하거나 공유하지 마세요.

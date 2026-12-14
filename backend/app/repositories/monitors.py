@@ -1,12 +1,8 @@
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.models import Monitor, MonitorURLVersion
-
-
-def _validate_page(limit: int, offset: int) -> None:
-    if type(limit) is not int or not 1 <= limit <= 100 or type(offset) is not int or offset < 0:
-        raise ValueError("Expected an integer limit from 1 to 100 and a nonnegative integer offset.")
+from backend.app.repositories._validation import validate_page, validate_url
 
 
 class MonitorRepository:
@@ -17,12 +13,12 @@ class MonitorRepository:
 
     async def create(self, name: str, url: str, interval_seconds: int = 60) -> Monitor:
         """Insert an already approved URL and its first version in one transaction."""
+        validate_url(url)
         monitor = Monitor(name=name, url=url, interval_seconds=interval_seconds)
         self.session.add(monitor)
         # The current URL foreign key is checked at commit, after both flushes.
         await self.session.flush()
-        self.session.add(MonitorURLVersion(monitor_id=monitor.id, version=monitor.url_version, url=url))
-        await self.session.flush()
+        await self.add_url_version(monitor.id, monitor.url_version, url)
         return monitor
 
     async def get_by_id(self, monitor_id: int) -> Monitor | None:
@@ -31,7 +27,7 @@ class MonitorRepository:
     async def list_monitors(
         self, *, limit: int = 50, offset: int = 0, include_archived: bool = False,
     ) -> list[Monitor]:
-        _validate_page(limit, offset)
+        validate_page(limit, offset)
         query = select(Monitor)
         if not include_archived:
             query = query.where(Monitor.lifecycle != "archived")
@@ -48,7 +44,7 @@ class MonitorRepository:
     async def list_url_versions(
         self, monitor_id: int, *, limit: int = 50, offset: int = 0,
     ) -> list[MonitorURLVersion]:
-        _validate_page(limit, offset)
+        validate_page(limit, offset)
         query = (
             select(MonitorURLVersion)
             .where(MonitorURLVersion.monitor_id == monitor_id)
@@ -56,3 +52,15 @@ class MonitorRepository:
             .limit(limit).offset(offset)
         )
         return list(await self.session.scalars(query))
+
+    async def highest_url_version(self, monitor_id: int) -> int | None:
+        query = select(func.max(MonitorURLVersion.version)).where(MonitorURLVersion.monitor_id == monitor_id)
+        return await self.session.scalar(query)
+
+    async def add_url_version(self, monitor_id: int, version: int, url: str) -> MonitorURLVersion:
+        """Caller must own the new monitor or hold its row lock."""
+        validate_url(url)
+        row = MonitorURLVersion(monitor_id=monitor_id, version=version, url=url)
+        self.session.add(row)
+        await self.session.flush()
+        return row

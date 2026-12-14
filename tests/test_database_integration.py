@@ -16,6 +16,8 @@ from sqlalchemy import delete, event, func, select, text
 from sqlalchemy.exc import DBAPIError, IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, async_sessionmaker
 
+from monitor_scenarios import verify_monitor_operations
+
 from backend.app.config import Settings
 from backend.app.database import create_database_engine, get_database_session
 from backend.app.main import app, create_server_loop, lifespan
@@ -147,7 +149,7 @@ def test_request_sessions_with_postgresql(
     run_integration(check())
 
 
-@pytest.mark.parametrize("scenario", ["valid", "conflict", "future"])
+@pytest.mark.parametrize("scenario", ["valid", "conflict", "future", "oversized"])
 def test_alembic_migrates_temporary_database(
     local_database_url: SplitResult, tmp_path: Path, scenario: str,
 ) -> None:
@@ -204,7 +206,8 @@ def test_alembic_migrates_temporary_database(
                 application_tables = {"monitors", "check_results", "incidents"}
                 legacy_tables = application_tables | {"alembic_version"}
                 current_tables = legacy_tables | {"monitor_url_versions"}
-                assert "0003 (head)" in await cli("heads")
+                assert "0004 (head)" in await cli("heads")
+                assert "Parent: 0003" in await cli("show", "0004")
                 assert "Parent: 0002" in await cli("show", "0003")
                 assert "Rev: 0001" in await cli("show", "0001")
                 assert "Parent: 0001" in await cli("show", "0002")
@@ -220,7 +223,7 @@ def test_alembic_migrates_temporary_database(
                     await seed_legacy_data(engine, scenario)
                     original = await core_rows(engine)
 
-                if scenario != "valid":
+                if scenario in {"conflict", "future"}:
                     await cli("upgrade", "head", error="Database migration failed")
                     assert await revision_state() == (legacy_tables, ["0002"])
                     async with managed_engine(temporary_url) as engine:
@@ -229,16 +232,49 @@ def test_alembic_migrates_temporary_database(
                     print(f"Rejected {scenario} history safely. All original rows and 0002 preserved.")
                     return
 
-                await cli("upgrade", "head")
-                assert "0003 (head)" in await cli("current")
+                await cli("upgrade", "0003")
                 assert await revision_state() == (current_tables, ["0003"])
+                async with managed_engine(temporary_url) as engine:
+                    assert await core_rows(engine) == original
+                    await verify_backfill(engine)
+                    if scenario == "oversized":
+                        async with engine.begin() as conn:
+                            await conn.execute(text("""
+                                INSERT INTO monitor_url_versions (monitor_id, version, url)
+                                SELECT id, 5, rpad('https://legacy.invalid/oversize', 2049, 'x') FROM monitors
+                            """))
+                    legacy_versions = await version_rows(engine)
+                    catalog = await version_catalog(engine)
+                    assert "ck_monitor_url_versions_url_length" not in catalog
+
+                if scenario == "oversized":
+                    await cli("upgrade", "0004", error="Database migration failed")
+                    assert await revision_state() == (current_tables, ["0003"])
+                    async with managed_engine(temporary_url) as engine:
+                        assert await core_rows(engine) == original
+                        assert await version_rows(engine) == legacy_versions
+                        assert await version_catalog(engine) == catalog
+                    print("Rejected 2049-byte legacy URL safely. 0003 data and constraints unchanged.")
+                    return
+
+                await cli("upgrade", "0004")
+                assert "0004 (head)" in await cli("current")
+                assert await revision_state() == (current_tables, ["0004"])
                 async with managed_engine(temporary_url) as engine:
                     async with engine.connect() as data_connection:
                         await inspect_core_schema(data_connection)
+                    assert await version_rows(engine) == legacy_versions
+                    installed = await version_catalog(engine)
+                    assert "octet_length(url) <= 2048" in installed.pop("ck_monitor_url_versions_url_length")
+                    assert installed == catalog
                     assert await core_rows(engine) == original
                     await verify_backfill(engine)
                     assert await verify_core_data(engine) == (3, 13, 4)
                     await verify_repository(engine)
+                    await verify_truncate_guard(engine)
+                    assert [len(rows) for rows in (await core_rows(engine)).values()] == [5, 13, 4]
+                    async with asyncio.timeout(45):
+                        await verify_monitor_operations(engine)
                     before_repeat = await core_rows(engine)
                     versions = await version_rows(engine)
                 assert "No new upgrade operations detected" in await cli("check")
@@ -247,18 +283,30 @@ def test_alembic_migrates_temporary_database(
                 async with managed_engine(temporary_url) as engine, engine.connect() as data_connection:
                     counts = [await data_connection.scalar(select(func.count()).select_from(model))
                               for model in (Monitor, CheckResult, Incident)]
-                    assert counts == [5, 13, 4]
+                    assert counts == [7, 17, 8]
                     assert await core_rows(engine) == before_repeat
                     assert await version_rows(engine) == versions
                     print(f"Repeated head preserved data | monitors, checks, incidents = {counts}")
 
+                await cli("downgrade", "0003")
+                assert await revision_state() == (current_tables, ["0003"])
+                async with managed_engine(temporary_url) as engine:
+                    assert await version_catalog(engine) == catalog
+                    assert await core_rows(engine) == before_repeat
+                    assert await version_rows(engine) == versions
+                    await verify_truncate_guard(engine)
+                await cli("upgrade", "head")
+                assert await revision_state() == (current_tables, ["0004"])
+                async with managed_engine(temporary_url) as engine:
+                    assert await core_rows(engine) == before_repeat
+                    assert await version_rows(engine) == versions
                 await cli("downgrade", "0002")
                 assert await revision_state() == (legacy_tables, ["0002"])
                 async with managed_engine(temporary_url) as engine:
                     await assert_version_objects_absent(engine)
                     assert await core_rows(engine) == before_repeat
                 await cli("upgrade", "head")
-                assert await revision_state() == (current_tables, ["0003"])
+                assert await revision_state() == (current_tables, ["0004"])
                 async with managed_engine(temporary_url) as engine:
                     assert await core_rows(engine) == before_repeat
                     await verify_backfill(engine)
@@ -268,15 +316,21 @@ def test_alembic_migrates_temporary_database(
                 assert (await cli("current")).strip() == "0001"
                 assert await revision_state() == ({"alembic_version"}, ["0001"])
                 await cli("upgrade", "head")
-                assert await revision_state() == (current_tables, ["0003"])
+                assert await revision_state() == (current_tables, ["0004"])
                 await cli("downgrade", "base")
                 assert not (await cli("current")).strip()
                 tables, revisions = await revision_state()
                 assert tables <= {"alembic_version"} and not revisions
 
                 up = await cli("upgrade", "head", "--sql")
-                partial = await cli("downgrade", "0003:0002", "--sql")
-                down = await cli("downgrade", "0003:base", "--sql")
+                limited = await cli("downgrade", "0004:0003", "--sql")
+                partial = await cli("downgrade", "0004:0002", "--sql")
+                down = await cli("downgrade", "0004:base", "--sql")
+                assert "LOCK TABLE monitor_url_versions" in up and "octet_length(url) > 2048" in up
+                assert "CHECK (octet_length(url) <= 2048)" in up
+                for sql in (limited, partial, down):
+                    assert "DROP CONSTRAINT ck_monitor_url_versions_url_length" in sql
+                assert limited.count("DROP ") == 1
                 assert up.count("CREATE TABLE") == 5 and "WHERE closed_at IS NULL" in up
                 for fragment in (
                     "CREATE TABLE monitor_url_versions", "LOCK TABLE monitors", "FROM check_results",
@@ -323,7 +377,7 @@ async def seed_legacy_data(engine: AsyncEngine, scenario: str) -> None:
                 (monitor_id, url_version, url_snapshot, config_generation, scheduled_at, completed_at, result)
             VALUES (:id, 1, 'https://legacy.invalid/check', 1, now(), now(), 'missed')
         """), {"id": monitor_id})
-        version = {"valid": 2, "conflict": 1, "future": 5}[scenario]
+        version = {"valid": 2, "oversized": 2, "conflict": 1, "future": 5}[scenario]
         await conn.execute(text("""
             INSERT INTO incidents (monitor_id, url_version, url_snapshot, opened_at, cause)
             VALUES (:id, :version, 'https://legacy.invalid/incident', now(), 'timeout')
@@ -344,6 +398,32 @@ async def version_rows(engine: AsyncEngine) -> list:
         return (await conn.execute(
             select(MonitorURLVersion).order_by(MonitorURLVersion.monitor_id, MonitorURLVersion.version)
         )).all()
+
+
+async def version_catalog(engine: AsyncEngine) -> dict[str, str]:
+    async with engine.connect() as conn:
+        rows = await conn.execute(text("""
+            SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint
+            WHERE conrelid = 'monitor_url_versions'::regclass OR confrelid = 'monitor_url_versions'::regclass
+            UNION ALL
+            SELECT tgname, pg_get_triggerdef(oid) FROM pg_trigger
+            WHERE tgrelid = 'monitor_url_versions'::regclass AND NOT tgisinternal AND tgenabled = 'O'
+        """))
+        catalog = dict(rows.all())
+        assert "TRUNCATE" in catalog["url_versions_append_only"]
+        return catalog
+
+
+async def verify_truncate_guard(engine: AsyncEngine) -> None:
+    before = await core_rows(engine), await version_rows(engine)
+    async with engine.begin() as conn:
+        with pytest.raises(IntegrityError) as caught:
+            async with conn.begin_nested():
+                await conn.execute(text("TRUNCATE monitors, monitor_url_versions, check_results, incidents"))
+        error = caught.value.orig
+        assert (error.sqlstate, error.diag.constraint_name) == ("23514", "url_versions_append_only")
+    assert (await core_rows(engine), await version_rows(engine)) == before
+    print("TRUNCATE rejected | 23514 | url_versions_append_only | all four tables preserved")
 
 
 async def assert_version_objects_absent(engine: AsyncEngine) -> None:

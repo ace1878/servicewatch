@@ -61,7 +61,8 @@ def test_migration_config_and_baseline(migration_config: Config) -> None:
     assert migration_config.get_main_option("sqlalchemy.url") is None
     assert Path(directory.dir).resolve() == ROOT / "migrations"
     assert Path(directory.dir, "script.py.mako").is_file()
-    assert directory.get_heads() == ["0003"]
+    assert directory.get_heads() == ["0004"]
+    assert directory.get_revision("0004").down_revision == "0003"
     head = directory.get_revision("0003")
     assert head is not None and head.down_revision == "0002"
     core = directory.get_revision("0002")
@@ -83,15 +84,21 @@ def test_offline_uses_common_metadata_and_never_builds_engine(
         patch("backend.app.database.create_database_engine") as build,
     ):
         command.upgrade(migration_config, "0001", sql=True)
+        baseline_sql = migration_config.output_buffer.getvalue()
+        command.upgrade(migration_config, "0001:head", sql=True)
+        command.downgrade(migration_config, "0004:base", sql=True)
     build.assert_not_called()
-    assert configure.call_args.kwargs["target_metadata"] is Base.metadata
-    assert configure.call_args.kwargs["dialect_name"] == "postgresql+psycopg"
-    assert "url" not in configure.call_args.kwargs
+    assert configure.call_count == 3
+    for call in configure.call_args_list:
+        assert call.kwargs["target_metadata"] is Base.metadata
+        assert call.kwargs["dialect_name"] == "postgresql+psycopg"
+        assert "url" not in call.kwargs
     sql = migration_config.output_buffer.getvalue()
-    assert "CREATE TABLE alembic_version" in sql
-    assert "INSERT INTO alembic_version" in sql
-    assert sql.count("CREATE TABLE") == 1
-    assert "'0001'" in sql
+    assert "INSERT INTO alembic_version" in baseline_sql
+    assert baseline_sql.count("CREATE TABLE") == 1
+    assert "CREATE TABLE alembic_version" in baseline_sql and "'0001'" in baseline_sql
+    assert "CHECK (octet_length(url) <= 2048)" in sql
+    assert "DROP CONSTRAINT ck_monitor_url_versions_url_length" in sql
     assert all(value not in sql for value in (url, "fixture-user", "fixture@secret", "fixture%40secret"))
 
 

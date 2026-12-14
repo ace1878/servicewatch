@@ -33,6 +33,7 @@ class Base(DeclarativeBase):
     )
 
 
+MAX_URL_BYTES = 2048
 _FAILURE_REASONS = "('http_status', 'dns_error', 'connection_error', 'tls_error', 'timeout', 'header_limit')"
 
 
@@ -96,6 +97,7 @@ class MonitorURLVersion(Base):
     __table_args__ = (
         CheckConstraint("version > 0", name="positive_version"),
         CheckConstraint("btrim(url) <> ''", name="url_not_blank"),
+        CheckConstraint(f"octet_length(url) <= {MAX_URL_BYTES}", name="url_length"),
         UniqueConstraint("monitor_id", "version", "url"),
     )
 
