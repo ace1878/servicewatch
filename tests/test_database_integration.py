@@ -16,6 +16,7 @@ from sqlalchemy import delete, event, func, select, text
 from sqlalchemy.exc import DBAPIError, IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, async_sessionmaker
 
+from api_scenarios import verify_monitor_api
 from monitor_scenarios import verify_monitor_operations
 
 from backend.app.config import Settings
@@ -151,7 +152,7 @@ def test_request_sessions_with_postgresql(
 
 @pytest.mark.parametrize("scenario", ["valid", "conflict", "future", "oversized"])
 def test_alembic_migrates_temporary_database(
-    local_database_url: SplitResult, tmp_path: Path, scenario: str,
+    local_database_url: SplitResult, tmp_path: Path, scenario: str, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     name = "servicewatch_migration_" + uuid.uuid4().hex
     config = Path(__file__).resolve().parents[1] / "alembic.ini"
@@ -275,6 +276,8 @@ def test_alembic_migrates_temporary_database(
                     assert [len(rows) for rows in (await core_rows(engine)).values()] == [5, 13, 4]
                     async with asyncio.timeout(45):
                         await verify_monitor_operations(engine)
+                    async with asyncio.timeout(30):
+                        await verify_monitor_api(engine, dsn, monkeypatch)
                     before_repeat = await core_rows(engine)
                     versions = await version_rows(engine)
                 assert "No new upgrade operations detected" in await cli("check")
@@ -374,8 +377,8 @@ async def seed_legacy_data(engine: AsyncEngine, scenario: str) -> None:
         """))
         await conn.execute(text("""
             INSERT INTO check_results
-                (monitor_id, url_version, url_snapshot, config_generation, scheduled_at, completed_at, result)
-            VALUES (:id, 1, 'https://legacy.invalid/check', 1, now(), now(), 'missed')
+                (monitor_id, url_version, url_snapshot, config_generation, scheduled_at, completed_at, result, exclusion_reason)
+            VALUES (:id, 1, 'https://legacy.invalid/check', 1, now(), now(), 'missed', 'url_changed')
         """), {"id": monitor_id})
         version = {"valid": 2, "oversized": 2, "conflict": 1, "future": 5}[scenario]
         await conn.execute(text("""

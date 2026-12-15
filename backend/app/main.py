@@ -6,6 +6,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
+from backend.app.api.monitors import router as monitoring_router
 from backend.app.config import Settings
 from backend.app.database import create_database_engine, dispose_database_engine
 from backend.app.logging_config import application_logging
@@ -42,6 +43,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 
 app = FastAPI(title="ServiceWatch", lifespan=lifespan)
+app.include_router(monitoring_router)
 
 
 @app.get("/health/live")

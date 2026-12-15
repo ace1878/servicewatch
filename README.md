@@ -4,7 +4,7 @@ A web service and API monitoring platform for tracking availability, response ti
 
 ## 현재 개발 상태
 
-v1.0.0을 향한 초기 개발 단계입니다. 지금은 FastAPI 앱과 생존 상태 API를 실행할 수 있습니다. 생존 상태 API는 프로세스가 HTTP 요청에 응답할 수 있는지만 확인합니다. 준비 상태 API와 서비스 검사는 후속 단계입니다.
+v1.0.0을 향한 초기 개발 단계입니다. FastAPI에서 생존 상태 API와 개발·테스트용 모니터링 조회 API를 제공합니다. 생존 상태 API는 프로세스가 HTTP 요청에 응답할 수 있는지만 확인합니다. 준비 상태 API와 서비스 검사는 후속 단계입니다.
 
 ## 설치
 
@@ -173,13 +173,41 @@ curl.exe -i http://127.0.0.1:8000/health/live
 
 응답은 HTTP 200, `Content-Type: application/json`, 본문 `{"status":"ok"}`입니다. OpenAPI 명세는 `http://127.0.0.1:8000/openapi.json`, 대화형 문서는 `http://127.0.0.1:8000/docs`에서 확인합니다. 서버 터미널에서 Ctrl+C를 누르면 종료됩니다.
 
+## 읽기 전용 모니터링 API
+
+**development와 test 전용입니다.** 인증·권한 검사가 없으므로 서버는 위 명령대로 루프백에만 바인딩하고 합성 URL과 데이터만 사용하세요. 운영 대상 주소나 비밀값을 넣지 마세요. `production` 또는 신뢰할 수 있는 앱 설정이 없는 경우 DB 접근 전에 404로 차단합니다. 이 임시 제한은 향후 인증·권한 정책으로 교체합니다. `/health/live`는 별도로 동작합니다. `/docs`와 `/openapi.json`은 데이터 조회 없이 열리며 운영 문서 접근 정책은 후속 범위입니다.
+
+| GET 경로 | 조회 기준과 정렬 |
+| --- | --- |
+| `/api/v1/monitors` | ID 오름차순. 기본 active·paused, `include_archived=true`로 보관 대상도 포함 |
+| `/api/v1/monitors/{monitor_id}` | 보관 대상 포함 단건 |
+| `/api/v1/monitors/{monitor_id}/url-versions` | 버전 번호 오름차순. 누락된 번호가 있을 수 있음 |
+| `/api/v1/monitors/{monitor_id}/check-results` | 완료 시각, ID 내림차순. 차단·누락·집계 제외 결과 포함 |
+| `/api/v1/monitors/{monitor_id}/incidents` | 발생 시각, ID 내림차순. 열린 장애와 종료 장애 모두 포함 |
+
+목록은 `{"items":[],"limit":50,"offset":0}` 형태입니다. limit은 1~100, offset은 0~9223372036854775807입니다. 범위를 벗어난 페이지나 일치하는 기록이 없는 경우 200과 빈 배열을 반환합니다. 동시 삽입 시 페이지 사이에 중복·누락이 생길 수 있습니다. ID는 JSON 정수이며 양의 signed bigint 범위입니다. JavaScript Number에서 큰 ID의 정밀도가 손실될 수 있어 프론트엔드 연동 전에 표현 방식을 재검토합니다.
+
+검사·장애 이력은 기본적으로 모든 URL 버전을 포함합니다. 선택 필터는 `url_version`(1~2147483647), `start`, `end`입니다. 시간대를 명시한 ISO 8601 시각으로 시작 포함·종료 제외 `[start, end)`를 조회하며 각 경계는 생략할 수 있습니다. 양쪽을 지정하면 시작이 더 빨라야 합니다. 응답은 UTC(`Z`)이며 미확정 시각은 null입니다. 장애 구간 겹침·통계는 계산하지 않습니다.
+
+전용 DB에 리비전 `0004`를 적용한 뒤 위 서버를 실행하세요. 다음은 합성 대상 ID 1을 가정한 예시입니다.
+
+```powershell
+curl.exe "http://127.0.0.1:8000/api/v1/monitors?limit=10&offset=0&include_archived=true"
+curl.exe "http://127.0.0.1:8000/api/v1/monitors/1"
+curl.exe "http://127.0.0.1:8000/api/v1/monitors/1/url-versions"
+curl.exe "http://127.0.0.1:8000/api/v1/monitors/1/check-results?url_version=1&start=2026-01-01T00:00:00Z&end=2026-01-02T00:00:00Z"
+curl.exe "http://127.0.0.1:8000/api/v1/monitors/1/incidents"
+```
+
+오류는 `detail` 문자열로 반환합니다. 잘못된 입력은 400, 없는 대상은 404, DB 미설정·작업 실패는 503, 예상하지 못한 내부 오류는 500입니다. URL 승인·SSRF 방어, 쓰기 API, 자동 검사·스케줄링·장애 감지·알림은 아직 제공하지 않습니다. 외부 공개 전 인증과 배포 계층 로그 정책도 필요합니다.
+
 ## 테스트
 
 ```powershell
 .\.venv\Scripts\python.exe -m pytest
 ```
 
-테스트는 FastAPI TestClient를 사용하며 실행 중인 서버 없이 동작합니다.
+조회 계약만 확인하려면 `.\.venv\Scripts\python.exe -m pytest -W error tests/test_monitor_api.py`를 실행하세요. 아래 PostgreSQL 통합 테스트는 임시 DB에서 ASGI 요청 전후 네 테이블과 실행 SQL도 확인합니다. 두 테스트 모두 실행 중인 웹 서버가 필요하지 않습니다.
 
 ### PostgreSQL 통합 테스트
 
