@@ -97,7 +97,7 @@ $env:SERVICEWATCH_DATABASE_URL = 'postgresql://demo_user:demo_password@db.exampl
 
 한 대상에 검사와 장애 이력이 각각 여러 건 연결됩니다. 이력이 연결된 대상은 외래키로 직접 삭제를 제한합니다. 보관 기능은 후속 작업입니다. 시간은 UTC 기준의 시간대 포함 값으로 전달합니다. PostgreSQL `timestamptz`는 절대 시점을 보존하며 표시 오프셋은 세션 시간대에 따라 달라질 수 있습니다. `updated_at`은 SQLAlchemy UPDATE에서 갱신되며 직접 SQL 작성자는 값을 명시해야 합니다.
 
-URL 버전은 대상 주소의 버전을, 설정 세대는 검사 유효 범위를 구분합니다. `(monitor_id, config_generation, scheduled_at)`은 동일 예약의 중복 결과를 막습니다. 실행권, 스케줄링, 판정 상태 전이, SSRF 검증, 활성 대상 수 제한과 보존 배치는 후속 범위입니다. 기록에는 승인된 URL만 넘기고 요청 인증정보·응답 본문·전체 헤더는 저장하지 않습니다.
+URL 버전은 대상 주소의 버전을, 설정 세대는 검사 유효 범위를 구분합니다. `(monitor_id, config_generation, scheduled_at)`은 동일 예약의 중복 결과를 막습니다. 실행권, 스케줄링, 판정 상태 전이, 실제 송신 시 SSRF 검증, 활성 대상 수 제한과 보존 배치는 후속 범위입니다. 기록에는 승인된 URL만 넘기고 요청 인증정보·응답 본문·전체 헤더는 저장하지 않습니다.
 
 | 인덱스 키 | 목적 |
 | --- | --- |
@@ -128,7 +128,7 @@ async with session.begin():
 
 URL 변경은 대상 행을 잠근 뒤 최신 상태를 읽습니다. 보관 대상은 거부하고 동일 문자열이면 그대로 반환합니다. 실제 변경 시 현재 번호와 저장된 최대 번호 중 큰 값에 1을 더해 새 버전을 추가합니다. 설정 세대는 별도로 1 증가합니다. 판정은 `unknown`, 연속 횟수는 0, 최근 유효 검사 시각은 NULL로 초기화합니다. 관리 상태는 유지하며 다음 예약은 활성 대상이면 변경 시각, 중지 대상이면 NULL입니다. 같은 UTC 시각에 열린 장애를 `url_changed`로 종료하고 복구 알림은 보내지 않습니다. 과거 URL·검사·종료 장애는 보존합니다.
 
-URL 승인·DNS·SSRF 검증은 상위 계층의 후속 작업입니다. 잠금 중 외부 요청을 하지 마세요. 실제 예약 실행과 늦은 검사 결과의 실행권·설정 세대 검증 및 집계 제외 처리는 아직 구현하지 않았습니다.
+대상 서비스와 목적지 검증 정책의 연동은 후속 작업입니다. 잠금 중 외부 요청을 하지 마세요. 실제 예약 실행과 늦은 검사 결과의 실행권·설정 세대 검증 및 집계 제외 처리는 아직 구현하지 않았습니다.
 
 ### 리비전 적용과 복구
 
@@ -199,7 +199,7 @@ curl.exe "http://127.0.0.1:8000/api/v1/monitors/1/check-results?url_version=1&st
 curl.exe "http://127.0.0.1:8000/api/v1/monitors/1/incidents"
 ```
 
-오류는 `detail` 문자열로 반환합니다. 잘못된 입력은 400, 없는 대상은 404, DB 미설정·작업 실패는 503, 예상하지 못한 내부 오류는 500입니다. URL 승인·SSRF 방어, 쓰기 API, 자동 검사·스케줄링·장애 감지·알림은 아직 제공하지 않습니다. 외부 공개 전 인증과 배포 계층 로그 정책도 필요합니다.
+오류는 `detail` 문자열로 반환합니다. 잘못된 입력은 400, 없는 대상은 404, DB 미설정·작업 실패는 503, 예상하지 못한 내부 오류는 500입니다. 관리자 URL 승인·실제 송신 보호, 쓰기 API, 자동 검사·스케줄링·장애 감지·알림은 아직 제공하지 않습니다. 외부 공개 전 인증과 배포 계층 로그 정책도 필요합니다.
 
 ## HTTP 검사 엔진 코어
 
@@ -210,6 +210,31 @@ curl.exe "http://127.0.0.1:8000/api/v1/monitors/1/incidents"
 - 불변 `CheckOutcome`은 UTC 시작·완료 시각과 단조 시계로 잰 밀리초(소수점 버림)를 반환합니다. `response_time_ms`는 전체 헤더 수신까지, `elapsed_ms`는 정리 완료까지입니다. 벽시계 역행 시 완료 시각의 하한은 시작 시각입니다. 헤더 미완료 또는 기한 초과 시 응답 시간은 비웁니다. HTTP 상태는 DNS·연결·TLS 오류에서 비우고, 기한·헤더 제한 오류에서는 확인된 값만 남깁니다.
 
 저장소 루트에서 `.\.venv\Scripts\python.exe -m pytest -W error tests/test_check_engine.py`로 가짜 전송을 검증합니다. 실제 네트워크 전송 구현이나 기본 연결 경로, DB 저장 연동은 없습니다. 실제 송신 전 URL 승인·SSRF 방어, 파싱 중 헤더 제한, 취소 시 연결 종료를 별도로 구현하고 검증해야 합니다.
+
+## 목적지 검증 정책
+
+`backend.app.security`는 실제 송신과 분리된 정책 모듈입니다. `parse_target`은 문법만 검사합니다. `validate_destination`은 승인과 IP 정책까지 통과한 경우에만 불변 스냅샷을 반환합니다. 저장소의 `validate_url`은 기존처럼 저장 형식과 길이만 검사합니다.
+
+- 절대 HTTP(S) URL은 UTF-8 기준 최대 2048바이트입니다. 사용자 정보, 빈 구분자를 포함한 쿼리·프래그먼트, 공백·제어 문자, 역슬래시, authority의 퍼센트 인코딩을 거부합니다. 빈 경로는 `/`로 표현하고 `//`로 시작하는 경로는 거부합니다. 경로의 `%HH`는 ASCII 비예약 문자와 정상 UTF-8 비ASCII 문자만 허용합니다. 검사용으로만 디코딩하며 공백·제어 문자와 인코딩된 구분자·퍼센트는 거부하고 원래 경로를 보존합니다.
+- DNS 이름은 ASCII 소문자로 비교합니다. 2개 이상 레이블(각 1~63자, 전체 최대 253자)을 요구하며 끝의 점, 원시 Unicode와 `xn--` 레이블을 거부합니다. 숫자·16진수 형태로 끝나는 이름은 정규 점 십진 IPv4만 허용합니다. IPv6 리터럴은 대괄호가 필요하며 승인 키에는 괄호 없는 압축 주소를 씁니다.
+- 호출자는 관리자가 별도로 승인한 **스킴·호스트·적용 포트** 튜플을 `frozenset`으로 전달합니다. 포트는 1~65535의 선행 0 없는 십진수이며 생략 시 HTTP 80, HTTPS 443입니다. 기본은 거부입니다. 하위 도메인, 다른 스킴과 포트는 각각 승인해야 합니다. 요청 URL에서 승인 목록을 만들지 마세요.
+- IP 리터럴은 DNS를 건너뜁니다. 모든 주소는 전역 유니캐스트 여부와 특수 대역을 검사합니다. 사설·루프백·링크 로컬·공유 주소·멀티캐스트·메타데이터 주소 및 특수 목적 대역을 차단합니다. IPv6는 `2000::/3` 안에서 추가 제한하며 scope, 공개 IPv4를 포함한 mapped 주소, 6to4, Teredo, 표준 NAT64 두 대역과 ISATAP 형식을 거부합니다.
+
+```python
+from backend.app.security.destination import validate_destination
+
+# 호출자가 승인 목록과 비동기 resolver를 제공하는 예시
+approved = frozenset({("https", "monitor.example.invalid", 443)})
+snapshot = await validate_destination(
+    "https://monitor.example.invalid/health", approved=approved, resolver=resolver,
+)
+```
+
+승인된 DNS 이름만 매번 새로 조회합니다. 주입된 `resolve(hostname)`은 A와 AAAA 전체를 각각 문자열 튜플로 담은 `DNSAnswer(a, aaaa)`를 반환해야 합니다. 빈 튜플은 정상 NODATA입니다. 한쪽이라도 미확인(`None`), 실패, 잘못된 주소, 금지 IP가 있거나 양쪽 모두 비면 전체를 거부합니다. 모든 주소 검증 후 A, AAAA 순으로 첫 등장만 남깁니다. 조회 실패는 `ResolverFailure` 또는 `TimeoutError`로 신호하고 취소 시 정리 후 전파합니다.
+
+`snapshot.target`은 원래 호스트와 경로를, `snapshot.addresses`는 검증 시점의 숫자 IP를 보존합니다. 스냅샷을 승인 토큰으로 재사용하지 마세요. 기본 resolver, 실제 HTTP 전송, 승인 관리 및 앱·검사 엔진 연동은 없습니다. DNS rebinding과 검증·연결 사이의 경합에 대비해 실제 연결 직전 재검증, 숫자 IP 고정, 피어·Host·SNI·인증서·프록시 및 배포망 검증이 필요합니다.
+
+가짜 resolver로만 검증하려면 `.\.venv\Scripts\python.exe -m pytest -W error tests/test_destination.py`를 실행합니다. 설계 참고 문서는 [OWASP SSRF 지침](https://cheatsheetseries.owasp.org/cheatsheets/Server_Side_Request_Forgery_Prevention_Cheat_Sheet.html), Python 3.14의 [URL 파싱](https://docs.python.org/3.14/library/urllib.parse.html) 및 [IP 주소 분류](https://docs.python.org/3.14/library/ipaddress.html)입니다.
 
 ## 테스트
 
