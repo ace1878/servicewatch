@@ -1,9 +1,18 @@
 import asyncio
 from collections.abc import Callable
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from time import monotonic_ns
 
 from .contracts import CheckOutcome, CheckRequest, ResponseHead, Transport, TransportFailure
+
+
+_deadline = ContextVar[float | None]("check_deadline", default=None)
+
+
+def current_check_deadline() -> float | None:
+    """The absolute loop deadline shared by all transport phases of this check."""
+    return _deadline.get()
 
 
 def _utc_now() -> datetime:
@@ -24,6 +33,7 @@ async def check_http(
     start_ns = clock_ns()
     timeout = asyncio.timeout_at(deadline)
     status = response_ms = None
+    token = _deadline.set(deadline)
     try:
         async with timeout:
             async with transport.get(
@@ -43,6 +53,8 @@ async def check_http(
         if not timeout.expired():
             raise
         reason = "timeout"
+    finally:
+        _deadline.reset(token)
 
     elapsed_ns = clock_ns() - start_ns
     # A late return can race the loop's deadline callback or suppress its cancellation.

@@ -236,6 +236,16 @@ snapshot = await validate_destination(
 
 가짜 resolver로만 검증하려면 `.\.venv\Scripts\python.exe -m pytest -W error tests/test_destination.py`를 실행합니다. 설계 참고 문서는 [OWASP SSRF 지침](https://cheatsheetseries.owasp.org/cheatsheets/Server_Side_Request_Forgery_Prevention_Cheat_Sheet.html), Python 3.14의 [URL 파싱](https://docs.python.org/3.14/library/urllib.parse.html) 및 [IP 주소 분류](https://docs.python.org/3.14/library/ipaddress.html)입니다.
 
+## 보안 연결 코어
+
+`backend.app.checks.connection.open_pinned`는 호출자가 연결 직전에 승인·검증한 `Destination`과 그 안에서 선택한 IP 하나를 받습니다. 주입한 커넥터에는 숫자 IP와 대상 포트, 절대 기한만 전달합니다. DNS 재조회·재시도·다른 주소로의 전환은 없습니다. 실제 피어의 숫자 IP와 포트가 둘 다 일치해야 연결을 반환합니다. IPv6 표기 차이는 주소 값으로 비교하며 scope와 IPv4 매핑 주소는 계속 거부합니다.
+
+- HTTPS에서는 원래 DNS 이름을 인증서 검증과 SNI에 사용합니다. IP 리터럴은 SNI 없이 인증서의 IP 주소와 대조합니다. 인증서 체인과 대상 신원 검증은 필수입니다. HTTP에는 TLS 설정이 없습니다. 이 계약은 실제 핸드셰이크를 수행하지 않습니다.
+- 커넥터가 반환할 때까지 자원 정리는 커넥터가 맡습니다. 이후 검증 실패·기한 초과·취소 시 코어가 즉시 닫고, 성공 시 호출자가 `finally`에서 `result.connection.close()`를 한 번 호출합니다. 닫기는 대기 없이 자원을 해제해야 합니다. 정리 오류는 원래 예외에 메모로 남기며 외부 취소는 전파합니다.
+- `check_http` 안에서는 검사 전체의 절대 기한(기본 5초)을 공유합니다. 별도로 넘긴 기한은 남은 시간을 늘릴 수 없습니다. 검사 밖에서는 이벤트 루프의 `loop.time()` 기준 절대 기한을 지정해야 합니다.
+
+`.\.venv\Scripts\python.exe -m pytest -W error tests/test_connection.py`로 가짜 커넥터를 검증합니다. 실제 DNS·소켓·TLS·HTTP 어댑터는 없습니다. DNS rebinding 방어를 위해 실제 연결 직전의 정책 검증과 소켓 피어 확인을 연동하고, Host·SNI·인증서 검증 및 송신 경로 통제를 실제 환경에서 검증해야 합니다.
+
 ## 테스트
 
 ```powershell
