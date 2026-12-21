@@ -37,7 +37,7 @@ class Connector(Protocol):
 
 @dataclass(frozen=True, slots=True, repr=False)
 class TLSIdentity:
-    """Mandatory chain and reference identity checks for a future TLS adapter."""
+    """Mandatory chain and reference identity checks for the TLS adapter."""
 
     reference: str | IPAddress
     verify_certificate: Literal[True] = field(default=True, init=False)
@@ -85,7 +85,7 @@ def _validate_pin(destination: Destination, address: IPAddress) -> TargetURL:
     return target
 
 
-def _verify_peer(connection: Connection, address: IPAddress, port: int) -> None:
+def verify_peer(connection: Connection, address: IPAddress, port: int) -> None:
     try:
         peer = connection.peer_address()
         if (type(peer) is tuple and len(peer) == 2 and type(peer[0]) is str
@@ -100,13 +100,7 @@ def _verify_peer(connection: Connection, address: IPAddress, port: int) -> None:
     raise PeerVerificationError("Could not verify connected peer.")
 
 
-async def open_pinned(
-    destination: Destination, address: IPAddress, *, connector: Connector, deadline: float | None = None,
-) -> PinnedConnection:
-    """Borrow the check's loop.time() deadline or require one outside check_http.
-    On success the caller must close the returned connection in a finally block.
-    """
-    target = _validate_pin(destination, address)
+def connection_deadline(deadline: float | None) -> float:
     active = current_check_deadline()
     if deadline is None:
         deadline = active
@@ -114,6 +108,24 @@ async def open_pinned(
         raise ValueError("Expected a finite absolute loop deadline.")
     if active is not None:
         deadline = min(active, deadline)
+    return deadline
+
+
+def close_on_error(connection: Connection, error: BaseException) -> None:
+    try:
+        connection.close()
+    except (Exception, asyncio.CancelledError):
+        error.add_note("Connection cleanup failed.")
+
+
+async def open_pinned(
+    destination: Destination, address: IPAddress, *, connector: Connector, deadline: float | None = None,
+) -> PinnedConnection:
+    """Borrow the check's loop.time() deadline or require one outside check_http.
+    On success the caller must close the returned connection in a finally block.
+    """
+    target = _validate_pin(destination, address)
+    deadline = connection_deadline(deadline)
     loop = asyncio.get_running_loop()
     if loop.time() >= deadline:
         raise TransportFailure("timeout")
@@ -136,15 +148,12 @@ async def open_pinned(
             # Deliver pending cancellation while this function still owns the handle.
             await asyncio.sleep(0)
         check_handoff()
-        _verify_peer(connection, address, target.port)
+        verify_peer(connection, address, target.port)
         check_handoff()
         return PinnedConnection(connection, target, address)
     except BaseException as error:
         if connection is not None:
-            try:
-                connection.close()
-            except (Exception, asyncio.CancelledError):
-                error.add_note("Connection cleanup failed.")
+            close_on_error(connection, error)
         if isinstance(error, TimeoutError) and timeout.expired():
             raise TransportFailure("timeout") from error
         raise

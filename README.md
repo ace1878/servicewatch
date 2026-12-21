@@ -209,7 +209,7 @@ curl.exe "http://127.0.0.1:8000/api/v1/monitors/1/incidents"
 - 기본 32 KiB(32768바이트)까지 허용합니다. 상태 줄, 중복 필드를 포함한 모든 헤더 줄, 줄 구분자와 마지막 빈 줄까지 원시 바이트로 셉니다. 초과는 `header_limit`입니다. 본문은 읽지 않습니다.
 - 불변 `CheckOutcome`은 UTC 시작·완료 시각과 단조 시계로 잰 밀리초(소수점 버림)를 반환합니다. `response_time_ms`는 전체 헤더 수신까지, `elapsed_ms`는 정리 완료까지입니다. 벽시계 역행 시 완료 시각의 하한은 시작 시각입니다. 헤더 미완료 또는 기한 초과 시 응답 시간은 비웁니다. HTTP 상태는 DNS·연결·TLS 오류에서 비우고, 기한·헤더 제한 오류에서는 확인된 값만 남깁니다.
 
-저장소 루트에서 `.\.venv\Scripts\python.exe -m pytest -W error tests/test_check_engine.py`로 가짜 전송을 검증합니다. 실제 네트워크 전송 구현이나 기본 연결 경로, DB 저장 연동은 없습니다. 실제 송신 전 URL 승인·SSRF 방어, 파싱 중 헤더 제한, 취소 시 연결 종료를 별도로 구현하고 검증해야 합니다.
+저장소 루트에서 `.\.venv\Scripts\python.exe -m pytest -W error tests/test_check_engine.py`로 가짜 전송을 검증합니다. HTTP 검사 엔진에 연결된 실제 전송 경로나 DB 저장 연동은 없습니다. 실제 송신 전 URL 승인·SSRF 방어, 파싱 중 헤더 제한, 취소 시 연결 종료를 별도로 구현하고 검증해야 합니다.
 
 ## 목적지 검증 정책
 
@@ -232,7 +232,7 @@ snapshot = await validate_destination(
 
 승인된 DNS 이름만 매번 새로 조회합니다. 주입된 `resolve(hostname)`은 A와 AAAA 전체를 각각 문자열 튜플로 담은 `DNSAnswer(a, aaaa)`를 반환해야 합니다. 빈 튜플은 정상 NODATA입니다. 한쪽이라도 미확인(`None`), 실패, 잘못된 주소, 금지 IP가 있거나 양쪽 모두 비면 전체를 거부합니다. 모든 주소 검증 후 A, AAAA 순으로 첫 등장만 남깁니다. 조회 실패는 `ResolverFailure` 또는 `TimeoutError`로 신호하고 취소 시 정리 후 전파합니다.
 
-`snapshot.target`은 원래 호스트와 경로를, `snapshot.addresses`는 검증 시점의 숫자 IP를 보존합니다. 스냅샷을 승인 토큰으로 재사용하지 마세요. 기본 resolver, 실제 HTTP 전송, 승인 관리 및 앱·검사 엔진 연동은 없습니다. DNS rebinding과 검증·연결 사이의 경합에 대비해 실제 연결 직전 재검증, 숫자 IP 고정, 피어·Host·SNI·인증서·프록시 및 배포망 검증이 필요합니다.
+`snapshot.target`은 원래 호스트와 경로를, `snapshot.addresses`는 검증 시점의 숫자 IP를 보존합니다. 스냅샷을 승인 토큰으로 재사용하지 마세요. 기본 resolver, 실제 HTTP 전송, 승인 관리 및 앱·검사 엔진 연동은 없습니다. 연결 어댑터는 아래의 숫자 IP 고정 및 피어 검증을 담당합니다.
 
 가짜 resolver로만 검증하려면 `.\.venv\Scripts\python.exe -m pytest -W error tests/test_destination.py`를 실행합니다. 설계 참고 문서는 [OWASP SSRF 지침](https://cheatsheetseries.owasp.org/cheatsheets/Server_Side_Request_Forgery_Prevention_Cheat_Sheet.html), Python 3.14의 [URL 파싱](https://docs.python.org/3.14/library/urllib.parse.html) 및 [IP 주소 분류](https://docs.python.org/3.14/library/ipaddress.html)입니다.
 
@@ -240,11 +240,24 @@ snapshot = await validate_destination(
 
 `backend.app.checks.connection.open_pinned`는 호출자가 연결 직전에 승인·검증한 `Destination`과 그 안에서 선택한 IP 하나를 받습니다. 주입한 커넥터에는 숫자 IP와 대상 포트, 절대 기한만 전달합니다. DNS 재조회·재시도·다른 주소로의 전환은 없습니다. 실제 피어의 숫자 IP와 포트가 둘 다 일치해야 연결을 반환합니다. IPv6 표기 차이는 주소 값으로 비교하며 scope와 IPv4 매핑 주소는 계속 거부합니다.
 
-- HTTPS에서는 원래 DNS 이름을 인증서 검증과 SNI에 사용합니다. IP 리터럴은 SNI 없이 인증서의 IP 주소와 대조합니다. 인증서 체인과 대상 신원 검증은 필수입니다. HTTP에는 TLS 설정이 없습니다. 이 계약은 실제 핸드셰이크를 수행하지 않습니다.
+- HTTPS에서는 원래 DNS 이름을 인증서 검증과 SNI에 사용합니다. IP 리터럴은 SNI 없이 인증서의 IP 주소와 대조합니다. 인증서 체인과 대상 신원 검증은 필수입니다. HTTP에는 TLS 설정이 없습니다. 핸드셰이크는 아래 어댑터가 담당합니다.
 - 커넥터가 반환할 때까지 자원 정리는 커넥터가 맡습니다. 이후 검증 실패·기한 초과·취소 시 코어가 즉시 닫고, 성공 시 호출자가 `finally`에서 `result.connection.close()`를 한 번 호출합니다. 닫기는 대기 없이 자원을 해제해야 합니다. 정리 오류는 원래 예외에 메모로 남기며 외부 취소는 전파합니다.
 - `check_http` 안에서는 검사 전체의 절대 기한(기본 5초)을 공유합니다. 별도로 넘긴 기한은 남은 시간을 늘릴 수 없습니다. 검사 밖에서는 이벤트 루프의 `loop.time()` 기준 절대 기한을 지정해야 합니다.
 
-`.\.venv\Scripts\python.exe -m pytest -W error tests/test_connection.py`로 가짜 커넥터를 검증합니다. 실제 DNS·소켓·TLS·HTTP 어댑터는 없습니다. DNS rebinding 방어를 위해 실제 연결 직전의 정책 검증과 소켓 피어 확인을 연동하고, Host·SNI·인증서 검증 및 송신 경로 통제를 실제 환경에서 검증해야 합니다.
+### TCP 및 TLS 어댑터
+
+`backend.app.checks.adapters.open_connection(snapshot, address, deadline=...)`은 연결 직전에 검증한 스냅샷과 그 안의 숫자 IP 하나를 받습니다. 다음 순서로 연결하며 HTTP 요청은 보내지 않습니다.
+
+1. IPv4 또는 IPv6에 맞는 비차단 소켓을 만들고 `inet_pton`으로 확인한 숫자 주소와 지정 포트에만 한 번 연결합니다. Windows Selector 루프에서 DNS 재조회, 프록시, 재시도나 대체 주소를 사용하지 않습니다.
+2. `getpeername()`의 실제 IP·포트를 커넥터와 연결 코어가 각각 대조합니다. 피어를 확인할 수 없거나 범위 식별자·매핑 주소 등 정책 위반이 있으면 TLS 시작 전에 닫습니다. HTTP는 여기서 검증된 TCP 연결만 반환합니다.
+3. HTTPS는 같은 소켓에서 `SSLObject`와 메모리 BIO로 핸드셰이크하고 피어를 다시 확인합니다. 시스템 기본 신뢰 저장소로 인증서 체인과 원래 대상의 SAN을 검증합니다. DNS 이름은 SNI에도 사용합니다. IP 리터럴도 `server_hostname`에 넘겨 IP SAN을 검증하며 DNS SNI는 보내지 않습니다.
+4. TCP·피어 확인·TLS·인계는 같은 절대 기한을 사용합니다. 실패나 취소 시 현재 소유자가 닫고, 성공 후에는 호출자가 `finally`에서 `result.connection.close()`를 호출합니다. 즉시 소켓을 해제하며 TLS 종료 응답을 기다리지 않습니다.
+
+테스트는 `.\.venv\Scripts\python.exe -m pytest -W error tests/test_connection.py tests/test_adapters.py`로 실행합니다. 실제 소켓은 루프백의 임시 포트만 사용합니다. 해당 테스트에서만 공개 IP 판정을 지정한 루프백 주소로 한정해 교체하고, 서버에서 실제 SNI를 확인합니다. 운영 주소 정책은 루프백을 계속 거부합니다.
+
+`tests/fixtures/loopback-*.pem`은 .NET CertificateRequest로 만든 테스트 전용 CA 인증서와 서버 인증서·공개된 테스트 키입니다. 테스트 클라이언트의 개별 컨텍스트에서만 CA를 신뢰합니다. 시스템에 설치하거나 운영에 사용하지 마세요. 서버 인증서 만료일(2040-01-01 UTC) 전에 새 테스트 CA와 키로 같은 DNS·IP SAN을 발급해 두 파일을 함께 교체하고 검증합니다.
+
+실제 DNS 리졸버, 연결 직전 승인 갱신과 검사 엔진의 연동, HTTP 송수신·Host 처리·헤더 제한 및 배포망 송신 통제는 후속 범위입니다. 이 테스트만으로 운영 환경의 DNS rebinding 방어를 보장할 수 없습니다.
 
 ## 테스트
 
