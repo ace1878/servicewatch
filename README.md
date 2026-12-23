@@ -209,7 +209,7 @@ curl.exe "http://127.0.0.1:8000/api/v1/monitors/1/incidents"
 - 기본 32 KiB(32768바이트)까지 허용합니다. 상태 줄, 중복 필드를 포함한 모든 헤더 줄, 줄 구분자와 마지막 빈 줄까지 원시 바이트로 셉니다. 초과는 `header_limit`입니다. 본문은 읽지 않습니다.
 - 불변 `CheckOutcome`은 UTC 시작·완료 시각과 단조 시계로 잰 밀리초(소수점 버림)를 반환합니다. `response_time_ms`는 전체 헤더 수신까지, `elapsed_ms`는 정리 완료까지입니다. 벽시계 역행 시 완료 시각의 하한은 시작 시각입니다. 헤더 미완료 또는 기한 초과 시 응답 시간은 비웁니다. HTTP 상태는 DNS·연결·TLS 오류에서 비우고, 기한·헤더 제한 오류에서는 확인된 값만 남깁니다.
 
-저장소 루트에서 `.\.venv\Scripts\python.exe -m pytest -W error tests/test_check_engine.py`로 가짜 전송을 검증합니다. HTTP 검사 엔진에 연결된 실제 전송 경로나 DB 저장 연동은 없습니다. 실제 송신 전 URL 승인·SSRF 방어, 파싱 중 헤더 제한, 취소 시 연결 종료를 별도로 구현하고 검증해야 합니다.
+저장소 루트에서 `.\.venv\Scripts\python.exe -m pytest -W error tests/test_check_engine.py`로 가짜 전송을 검증합니다. HTTP 검사 엔진에 연결된 실제 전송 경로나 DB 저장 연동은 없습니다. 아래 HTTP 계층은 검사 엔진과 독립적으로 검증합니다.
 
 ## 목적지 검증 정책
 
@@ -257,7 +257,7 @@ snapshot = await validate_destination(
 
 `tests/fixtures/loopback-*.pem`은 .NET CertificateRequest로 만든 테스트 전용 CA 인증서와 서버 인증서·공개된 테스트 키입니다. 테스트 클라이언트의 개별 컨텍스트에서만 CA를 신뢰합니다. 시스템에 설치하거나 운영에 사용하지 마세요. 서버 인증서 만료일(2040-01-01 UTC) 전에 새 테스트 CA와 키로 같은 DNS·IP SAN을 발급해 두 파일을 함께 교체하고 검증합니다.
 
-실제 DNS 리졸버, 연결 직전 승인 갱신과 검사 엔진의 연동, HTTP 송수신·Host 처리·헤더 제한 및 배포망 송신 통제는 후속 범위입니다. 이 테스트만으로 운영 환경의 DNS rebinding 방어를 보장할 수 없습니다.
+실제 DNS 리졸버, 연결 직전 승인 갱신과 검사 엔진의 연동 및 배포망 송신 통제는 후속 범위입니다. 이 테스트만으로 운영 환경의 DNS rebinding 방어를 보장할 수 없습니다.
 
 ### 애플리케이션 데이터 입출력
 
@@ -270,6 +270,18 @@ snapshot = await validate_destination(
 - 연결 시점의 절대 기한과 현재 검사 기한 중 더 이른 값을 적용합니다. TCP 오류(`connection_error`), TLS 오류, 시간 초과(`timeout`) 또는 취소 시 연결을 닫고 재사용을 차단합니다. 외부 취소는 전파합니다. 동기 SSL 호출이나 이미 실행 중인 신뢰 저장소 로딩 스레드를 즉시 중단할 수는 없습니다. 향후 스케줄러에서 실행기 작업 제출량과 대기열을 제한해야 합니다.
 
 `.\.venv\Scripts\python.exe -m pytest -W error tests/test_streams.py`로 루프백 TCP·TLS 1.2/1.3, 메모리 TLS 세션 티켓·잘린 레코드, 모의 부분 입출력·취소·경합을 검증합니다. 모든 TLS 제어 메시지와 운영 환경의 SSRF 방어를 검증한 것은 아닙니다.
+
+### HTTP/1.1 GET과 응답 헤더
+
+`backend.app.checks.http_transport.get_response_head(snapshot, address, deadline=...)`는 연결 직전에 승인·검증한 스냅샷과 그 안의 IP 하나를 받습니다. `open_stream`으로 한 번 연결해 GET 한 건과 `Connection: close`를 보냅니다. HTTPS는 기존 검증된 TLS 스트림을 사용합니다.
+
+- 요청 대상은 경로만 사용합니다. 빈 경로는 `/`이고 허용된 퍼센트 표기는 그대로 두며 비ASCII 문자만 UTF-8 바이트로 인코딩합니다. 기존 정책상 쿼리·프래그먼트·사용자 정보는 빈 구분자도 거부합니다. `Host`에는 원래의 정규 호스트를 쓰고 IPv6는 대괄호로 감싸며 비기본 포트만 붙입니다.
+- HTTP/1.0과 HTTP/1.1 응답을 바이트 단위로 해석합니다. 상태 줄은 CRLF 포함 4096바이트, 필드 줄은 CRLF 포함 8192바이트까지입니다. 중간 응답은 최대 5개이며 101은 거부합니다. 중간 응답을 포함해 필드 합계 100개, 모든 상태 줄·필드 줄·마지막 빈 줄의 합계 32768바이트까지 허용합니다. `max_header_bytes`로 한도를 낮출 수 있습니다.
+- `HTTPHead`는 최종 상태, 누적 바이트 수, 최종 필드의 이름·값 바이트 쌍을 반환합니다. 순서·중복·대소문자를 유지하고 값 양끝의 공백과 탭만 제거합니다. 헤더에는 민감정보가 있을 수 있으므로 기록하지 마세요. 잘못된 문법이나 미완성 응답은 `HTTPProtocolError`(`connection_error`), 한도 위반은 `header_limit`입니다.
+- `Content-Length`와 `Transfer-Encoding`은 일반 필드 문법만 검사합니다. 잘못된 값이나 상충하는 값도 그대로 두며 본문 경계를 결정하지 않습니다. 최종 빈 줄과 함께 들어온 본문 바이트는 버리고 더 읽지 않습니다. 리디렉션도 그대로 반환하며 재시도·연결 재사용은 없습니다.
+- 한 이벤트 루프에서 순차 실행하고 연결·송신·파싱에 같은 절대 기한을 적용합니다. 성공·실패·시간 초과·취소 모두 스트림을 닫고 외부 취소는 전파합니다. 검사 엔진과 실제 DNS 연동 및 배포망 SSRF 검증은 남아 있습니다.
+
+`.\.venv\Scripts\python.exe -m pytest -W error tests/test_http_transport.py`로 가짜 스트림 경계 사례와 루프백 TCP·TLS 요청 및 분할 응답을 검증합니다.
 
 ## 테스트
 
