@@ -232,7 +232,7 @@ snapshot = await validate_destination(
 
 승인된 DNS 이름만 매번 새로 조회합니다. 주입된 `resolve(hostname)`은 A와 AAAA 전체를 각각 문자열 튜플로 담은 `DNSAnswer(a, aaaa)`를 반환해야 합니다. 빈 튜플은 정상 NODATA입니다. 한쪽이라도 미확인(`None`), 실패, 잘못된 주소, 금지 IP가 있거나 양쪽 모두 비면 전체를 거부합니다. 모든 주소 검증 후 A, AAAA 순으로 첫 등장만 남깁니다. 조회 실패는 `ResolverFailure` 또는 `TimeoutError`로 신호하고 취소 시 정리 후 전파합니다.
 
-`snapshot.target`은 원래 호스트와 경로를, `snapshot.addresses`는 검증 시점의 숫자 IP를 보존합니다. 스냅샷을 승인 토큰으로 재사용하지 마세요. 기본 resolver, 실제 HTTP 전송, 승인 관리 및 앱·검사 엔진 연동은 없습니다. 연결 어댑터는 아래의 숫자 IP 고정 및 피어 검증을 담당합니다.
+`snapshot.target`은 원래 호스트와 경로를, `snapshot.addresses`는 검증 시점의 숫자 IP를 보존합니다. 스냅샷을 승인 토큰으로 재사용하지 마세요. 기본 resolver는 자동 등록하지 않습니다. 아래의 독립 전송 함수에서 조회와 검증을 연결합니다. 연결 어댑터는 아래의 숫자 IP 고정 및 피어 검증을 담당합니다.
 
 가짜 resolver로만 검증하려면 `.\.venv\Scripts\python.exe -m pytest -W error tests/test_destination.py`를 실행합니다. 설계 참고 문서는 [OWASP SSRF 지침](https://cheatsheetseries.owasp.org/cheatsheets/Server_Side_Request_Forgery_Prevention_Cheat_Sheet.html), Python 3.14의 [URL 파싱](https://docs.python.org/3.14/library/urllib.parse.html) 및 [IP 주소 분류](https://docs.python.org/3.14/library/ipaddress.html)입니다.
 
@@ -257,7 +257,7 @@ snapshot = await validate_destination(
 
 `tests/fixtures/loopback-*.pem`은 .NET CertificateRequest로 만든 테스트 전용 CA 인증서와 서버 인증서·공개된 테스트 키입니다. 테스트 클라이언트의 개별 컨텍스트에서만 CA를 신뢰합니다. 시스템에 설치하거나 운영에 사용하지 마세요. 서버 인증서 만료일(2040-01-01 UTC) 전에 새 테스트 CA와 키로 같은 DNS·IP SAN을 발급해 두 파일을 함께 교체하고 검증합니다.
 
-실제 DNS 리졸버, 연결 직전 승인 갱신과 검사 엔진의 연동 및 배포망 송신 통제는 후속 범위입니다. 이 테스트만으로 운영 환경의 DNS rebinding 방어를 보장할 수 없습니다.
+검사 엔진 연동 및 배포망 송신 통제는 후속 범위입니다. 이 테스트만으로 운영 환경의 DNS rebinding 방어를 보장할 수 없습니다.
 
 ### 애플리케이션 데이터 입출력
 
@@ -279,9 +279,19 @@ snapshot = await validate_destination(
 - HTTP/1.0과 HTTP/1.1 응답을 바이트 단위로 해석합니다. 상태 줄은 CRLF 포함 4096바이트, 필드 줄은 CRLF 포함 8192바이트까지입니다. 중간 응답은 최대 5개이며 101은 거부합니다. 중간 응답을 포함해 필드 합계 100개, 모든 상태 줄·필드 줄·마지막 빈 줄의 합계 32768바이트까지 허용합니다. `max_header_bytes`로 한도를 낮출 수 있습니다.
 - `HTTPHead`는 최종 상태, 누적 바이트 수, 최종 필드의 이름·값 바이트 쌍을 반환합니다. 순서·중복·대소문자를 유지하고 값 양끝의 공백과 탭만 제거합니다. 헤더에는 민감정보가 있을 수 있으므로 기록하지 마세요. 잘못된 문법이나 미완성 응답은 `HTTPProtocolError`(`connection_error`), 한도 위반은 `header_limit`입니다.
 - `Content-Length`와 `Transfer-Encoding`은 일반 필드 문법만 검사합니다. 잘못된 값이나 상충하는 값도 그대로 두며 본문 경계를 결정하지 않습니다. 최종 빈 줄과 함께 들어온 본문 바이트는 버리고 더 읽지 않습니다. 리디렉션도 그대로 반환하며 재시도·연결 재사용은 없습니다.
-- 한 이벤트 루프에서 순차 실행하고 연결·송신·파싱에 같은 절대 기한을 적용합니다. 성공·실패·시간 초과·취소 모두 스트림을 닫고 외부 취소는 전파합니다. 검사 엔진과 실제 DNS 연동 및 배포망 SSRF 검증은 남아 있습니다.
+- 한 이벤트 루프에서 순차 실행하고 연결·송신·파싱에 같은 절대 기한을 적용합니다. 성공·실패·시간 초과·취소 모두 스트림을 닫고 외부 취소는 전파합니다. 검사 엔진 연동 및 배포망 SSRF 검증은 남아 있습니다.
 
 `.\.venv\Scripts\python.exe -m pytest -W error tests/test_http_transport.py`로 가짜 스트림 경계 사례와 루프백 TCP·TLS 요청 및 분할 응답을 검증합니다.
+
+### 시스템 이름 조회와 승인된 단일 요청
+
+`backend.app.security.resolver.SystemResolver()`를 실행 중인 이벤트 루프에서 한 번 만들고 같은 루프의 검사들이 공유합니다. 호출자는 매번 원본 URL과 신뢰할 수 있는 최신 승인 목록을 `await backend.app.checks.secure_transport.get_secure_head(url, approved=approved, resolver=resolver, deadline=deadline)`에 전달합니다. 사용을 마치면 소유자가 루프를 닫기 전에 `finally`에서 `resolver.close()`를 호출합니다.
+
+- 교환마다 기존 URL 정책과 정확한 출처 승인을 확인합니다. 단일 레이블·끝의 점·IDNA·쿼리는 허용하지 않습니다. IP 리터럴은 DNS를 건너뜁니다. 승인된 정규 이름과 유효 포트로 OS `getaddrinfo(AF_UNSPEC, SOCK_STREAM, IPPROTO_TCP)`를 한 번 호출합니다. 앱에는 DNS 캐시가 없습니다. hosts 파일, 검색 접미사, 캐시, 시스템 설정이 결과에 영향을 줍니다. OS가 노출한 전체 목록을 검사하며 권한 DNS의 최신 응답이나 주소군별 조회 성공을 보장하지 않습니다.
+- 주소군·형식·프로토콜·포트가 다르거나 IPv6 흐름·범위 ID가 0이 아니면 거부합니다. 빈 결과와 잘못된 응답은 `dns_error`입니다. 금지 주소가 하나라도 있으면 전체를 정책 위반으로 거부합니다. 모든 주소 검증 후 중복을 제거하고 IPv4, IPv6 순으로 각 주소군의 반환 순서를 유지해 첫 주소 하나만 사용합니다. 실패 시 다른 주소로 연결하지 않습니다.
+- 같은 스냅샷과 숫자 IP를 기존 HTTP 전송 계층에 넘깁니다. 재조회 없이 해당 IP와 포트로만 연결하고 실제 피어를 대조합니다. TLS 인증서 검증·DNS 이름 SNI와 HTTP Host에는 원래 대상의 신원을 유지합니다. URL 검증부터 조회 대기·연결·응답 헤더·닫기까지 하나의 `loop.time()` 절대 기한을 사용하며 활성 검사 기한이 더 이르면 이를 따릅니다. 시간 초과는 `timeout`, 외부 취소는 그대로 전파합니다. 예상 밖의 조회 오류는 진단 정보를 숨긴 `RuntimeError`로 구별합니다.
+- 인스턴스별 전용 실행기의 스레드와 제출 후 미완료 작업은 각각 기본 4개(`capacity`)까지입니다. 제출 전에 자리를 확보하고 취소·만료 후에도 실제 작업 종료 또는 실행 전 취소 확인까지 유지합니다. 늦은 결과로 연결하지 않습니다. 닫으면 대기자를 깨우고 새 작업을 거부하며 대기열을 취소합니다. 실행 중인 OS 호출은 강제 종료할 수 없어 프로세스 종료가 지연될 수 있습니다.
+- `.\.venv\Scripts\python.exe -m pytest -W error tests/test_resolver.py tests/test_secure_transport.py`는 합성 조회와 격리된 루프백 TLS로 검증합니다. 검사 엔진·스케줄러 연동, 승인 목록 관리, 대기 호출 수와 TLS 실행기 제출량 제한, 배포망 송신 통제 및 종단 간 SSRF 검증은 남아 있습니다.
 
 ## 테스트
 
