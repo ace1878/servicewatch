@@ -5,24 +5,29 @@ from typing import Literal, Protocol, get_args
 
 
 TransportReason = Literal["dns_error", "connection_error", "tls_error", "timeout", "header_limit"]
+MAX_HEAD = 32 * 1024
 _MAX_MS = 2**31 - 1  # PostgreSQL INTEGER
+
+
+def validate_header_budget(limit: int) -> None:
+    if type(limit) is not int or not 1 <= limit <= MAX_HEAD:
+        raise ValueError(f"Expected a response head limit from 1 to {MAX_HEAD}.")
 
 
 @dataclass(frozen=True, slots=True)
 class CheckRequest:
-    """The caller must approve the destination before submitting a check."""
+    """Checking syntax here does not authorize the destination."""
 
     url: str = field(repr=False)
     timeout_seconds: float = 5.0
-    max_header_bytes: int = 32 * 1024
+    max_header_bytes: int = MAX_HEAD
 
     def __post_init__(self) -> None:
         if not isinstance(self.url, str) or not self.url.strip() or "\x00" in self.url:
             raise ValueError("Expected a nonblank approved URL without NUL characters.")
         if type(self.timeout_seconds) not in (int, float) or not 0 < self.timeout_seconds <= _MAX_MS / 1000:
             raise ValueError("Expected a positive timeout representable in milliseconds.")
-        if type(self.max_header_bytes) is not int or self.max_header_bytes <= 0:
-            raise ValueError("Expected a positive integer header limit.")
+        validate_header_budget(self.max_header_bytes)
 
 
 def _validate_status(status: int) -> None:

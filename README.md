@@ -203,13 +203,32 @@ curl.exe "http://127.0.0.1:8000/api/v1/monitors/1/incidents"
 
 ## HTTP 검사 엔진 코어
 
-`backend.app.checks.engine.check_http(request, transport)`는 상위 계층이 승인한 URL을 담은 `CheckRequest`와 필수 전송 객체를 받습니다. 비동기 GET 한 번만 요청하고 리디렉션과 재시도는 하지 않습니다. 전체 헤더를 받은 2xx는 성공, 나머지 유효한 응답(100~599)은 `http_status` 실패입니다. 전송 계층은 헤더가 완성되기 전의 실패를 `TransportFailure`로 구분합니다. 잘못된 상태 코드와 예상 밖 오류는 호출자에게 전파합니다.
+`backend.app.checks.engine.check_http(request, transport)`는 검사할 URL을 담은 `CheckRequest`와 필수 전송 객체를 받습니다. 비동기 GET 한 번만 요청하고 리디렉션과 재시도는 하지 않습니다. 전체 헤더를 받은 2xx는 성공, 나머지 유효한 응답(100~599)은 `http_status` 실패입니다. 전송 계층은 헤더가 완성되기 전의 실패를 `TransportFailure`로 구분합니다. 잘못된 상태 코드와 예상 밖 오류는 호출자에게 전파합니다.
 
 - 기본 전체 기한 5초를 DNS·연결·TLS·헤더 수신과 정리에 한 번만 적용합니다. 기한이 지나면 `timeout`이며, 외부 취소는 전송 계층이 자원을 정리한 뒤 호출자에게 전파합니다.
-- 기본 32 KiB(32768바이트)까지 허용합니다. 상태 줄, 중복 필드를 포함한 모든 헤더 줄, 줄 구분자와 마지막 빈 줄까지 원시 바이트로 셉니다. 초과는 `header_limit`입니다. 본문은 읽지 않습니다.
+- 요청과 전송 계층은 1~32768바이트의 정수만 허용합니다. 기본값과 최댓값은 32 KiB이며 잘못된 값은 조회 전에 거부합니다. 상태 줄, 중복 필드를 포함한 모든 헤더 줄, 줄 구분자와 마지막 빈 줄까지 원시 바이트로 셉니다. 초과는 `header_limit`입니다. 본문은 읽지 않습니다.
 - 불변 `CheckOutcome`은 UTC 시작·완료 시각과 단조 시계로 잰 밀리초(소수점 버림)를 반환합니다. `response_time_ms`는 전체 헤더 수신까지, `elapsed_ms`는 정리 완료까지입니다. 벽시계 역행 시 완료 시각의 하한은 시작 시각입니다. 헤더 미완료 또는 기한 초과 시 응답 시간은 비웁니다. HTTP 상태는 DNS·연결·TLS 오류에서 비우고, 기한·헤더 제한 오류에서는 확인된 값만 남깁니다.
 
-저장소 루트에서 `.\.venv\Scripts\python.exe -m pytest -W error tests/test_check_engine.py`로 가짜 전송을 검증합니다. HTTP 검사 엔진에 연결된 실제 전송 경로나 DB 저장 연동은 없습니다. 아래 HTTP 계층은 검사 엔진과 독립적으로 검증합니다.
+### 모니터별 보안 전송
+
+`backend.app.checks.secure_transport.SecureTransport`를 기존 `check_http`에 주입합니다. 다음은 신뢰할 수 있는 호출자가 같은 루프에서 여러 검사에 쓸 리졸버와 승인 조회 함수를 제공하는 예입니다.
+
+```python
+from backend.app.checks.contracts import CheckRequest
+from backend.app.checks.engine import check_http
+from backend.app.checks.secure_transport import SecureTransport
+
+transport = SecureTransport(monitor_id, url_version, approved_url, resolver)
+outcome = await check_http(CheckRequest(url), transport)
+```
+
+- 비동기 `approved_url(monitor_id, url_version)`은 매번 해당 모니터의 **현재 버전에 별도로 승인된 URL**을 조회합니다. 승인 누락·철회·버전 교체 시 `None`을 반환해야 합니다. 모니터 등록 여부나 요청 URL만으로 승인할 수 없습니다. 호출자가 신뢰할 ID·버전을 전달하고 승인 저장소와 철회 정책을 연결해야 합니다. 앱에는 기본 승인 제공자가 없습니다.
+- 요청과 승인 URL의 정규 스킴·호스트·적용 포트 및 경로가 모두 일치해야 합니다. 승인 후 기존 목적지 검증과 단일 IP 고정, 피어·TLS 검증, HTTP 헤더 파서를 사용합니다. 철회는 다음 조회부터 적용하며 이미 승인된 교환을 자동 중단하지 않습니다.
+- `InvalidURL`, `UnapprovedOrigin`, `ForbiddenAddress`는 검사 결과로 변환하거나 저장하지 않습니다. 이후 기록 계층에서 설정 오류와 정책 차단을 구분하고 장애 집계에서 제외해야 합니다. 승인 조회 자체의 오류는 세부 정보를 숨긴 `RuntimeError`로 전파합니다.
+- 엔진의 절대 기한은 승인 조회부터 정리까지 한 번만 적용합니다. 중간 응답을 지나 최종 헤더 검증이 끝나는 즉시 엔진이 응답 시간을 기록합니다. 스트림을 닫은 뒤에만 결과를 반환하며, 정리 중 기한을 넘기면 상태 코드는 유지하고 응답 시간은 비운 채 `timeout`으로 처리합니다. 외부 취소는 전파합니다.
+- 루프 소유자는 `SystemResolver` 하나를 공유하고 개별 검사가 끝났을 때 닫지 않습니다. 종료 시 새 검사 접수를 막고 진행 중인 검사를 완료하거나 취소한 뒤 루프를 닫기 전에 `resolver.close()`를 호출하세요. 먼저 닫으면 새 검사는 거부되고 대기 중인 DNS 호출자는 깨어나 실패합니다. 이미 시작한 교환을 일괄 취소하지는 않습니다. 닫힌 리졸버를 자동 교체하지 않습니다.
+
+`.\.venv\Scripts\python.exe -m pytest -W error tests/test_monitoring_transport.py`는 합성 DNS, 제어한 단조 시계, 격리된 루프백 TLS로 엔진을 검증합니다. FastAPI에서 자동 실행하거나 결과를 저장하지 않습니다. 출시 전 승인 관리와 앱 수명 주기, 스케줄러 접수·대기 수 및 TLS 실행기 제출량 제한, 배포망 송신 통제가 필요합니다.
 
 ## 목적지 검증 정책
 
@@ -257,7 +276,7 @@ snapshot = await validate_destination(
 
 `tests/fixtures/loopback-*.pem`은 .NET CertificateRequest로 만든 테스트 전용 CA 인증서와 서버 인증서·공개된 테스트 키입니다. 테스트 클라이언트의 개별 컨텍스트에서만 CA를 신뢰합니다. 시스템에 설치하거나 운영에 사용하지 마세요. 서버 인증서 만료일(2040-01-01 UTC) 전에 새 테스트 CA와 키로 같은 DNS·IP SAN을 발급해 두 파일을 함께 교체하고 검증합니다.
 
-검사 엔진 연동 및 배포망 송신 통제는 후속 범위입니다. 이 테스트만으로 운영 환경의 DNS rebinding 방어를 보장할 수 없습니다.
+배포망 송신 통제는 후속 범위입니다. 이 테스트만으로 운영 환경의 DNS rebinding 방어를 보장할 수 없습니다.
 
 ### 애플리케이션 데이터 입출력
 
@@ -279,7 +298,7 @@ snapshot = await validate_destination(
 - HTTP/1.0과 HTTP/1.1 응답을 바이트 단위로 해석합니다. 상태 줄은 CRLF 포함 4096바이트, 필드 줄은 CRLF 포함 8192바이트까지입니다. 중간 응답은 최대 5개이며 101은 거부합니다. 중간 응답을 포함해 필드 합계 100개, 모든 상태 줄·필드 줄·마지막 빈 줄의 합계 32768바이트까지 허용합니다. `max_header_bytes`로 한도를 낮출 수 있습니다.
 - `HTTPHead`는 최종 상태, 누적 바이트 수, 최종 필드의 이름·값 바이트 쌍을 반환합니다. 순서·중복·대소문자를 유지하고 값 양끝의 공백과 탭만 제거합니다. 헤더에는 민감정보가 있을 수 있으므로 기록하지 마세요. 잘못된 문법이나 미완성 응답은 `HTTPProtocolError`(`connection_error`), 한도 위반은 `header_limit`입니다.
 - `Content-Length`와 `Transfer-Encoding`은 일반 필드 문법만 검사합니다. 잘못된 값이나 상충하는 값도 그대로 두며 본문 경계를 결정하지 않습니다. 최종 빈 줄과 함께 들어온 본문 바이트는 버리고 더 읽지 않습니다. 리디렉션도 그대로 반환하며 재시도·연결 재사용은 없습니다.
-- 한 이벤트 루프에서 순차 실행하고 연결·송신·파싱에 같은 절대 기한을 적용합니다. 성공·실패·시간 초과·취소 모두 스트림을 닫고 외부 취소는 전파합니다. 검사 엔진 연동 및 배포망 SSRF 검증은 남아 있습니다.
+- 한 이벤트 루프에서 순차 실행하고 연결·송신·파싱에 같은 절대 기한을 적용합니다. 성공·실패·시간 초과·취소 모두 스트림을 닫고 외부 취소는 전파합니다. 배포망 SSRF 검증은 남아 있습니다.
 
 `.\.venv\Scripts\python.exe -m pytest -W error tests/test_http_transport.py`로 가짜 스트림 경계 사례와 루프백 TCP·TLS 요청 및 분할 응답을 검증합니다.
 
@@ -291,7 +310,7 @@ snapshot = await validate_destination(
 - 주소군·형식·프로토콜·포트가 다르거나 IPv6 흐름·범위 ID가 0이 아니면 거부합니다. 빈 결과와 잘못된 응답은 `dns_error`입니다. 금지 주소가 하나라도 있으면 전체를 정책 위반으로 거부합니다. 모든 주소 검증 후 중복을 제거하고 IPv4, IPv6 순으로 각 주소군의 반환 순서를 유지해 첫 주소 하나만 사용합니다. 실패 시 다른 주소로 연결하지 않습니다.
 - 같은 스냅샷과 숫자 IP를 기존 HTTP 전송 계층에 넘깁니다. 재조회 없이 해당 IP와 포트로만 연결하고 실제 피어를 대조합니다. TLS 인증서 검증·DNS 이름 SNI와 HTTP Host에는 원래 대상의 신원을 유지합니다. URL 검증부터 조회 대기·연결·응답 헤더·닫기까지 하나의 `loop.time()` 절대 기한을 사용하며 활성 검사 기한이 더 이르면 이를 따릅니다. 시간 초과는 `timeout`, 외부 취소는 그대로 전파합니다. 예상 밖의 조회 오류는 진단 정보를 숨긴 `RuntimeError`로 구별합니다.
 - 인스턴스별 전용 실행기의 스레드와 제출 후 미완료 작업은 각각 기본 4개(`capacity`)까지입니다. 제출 전에 자리를 확보하고 취소·만료 후에도 실제 작업 종료 또는 실행 전 취소 확인까지 유지합니다. 늦은 결과로 연결하지 않습니다. 닫으면 대기자를 깨우고 새 작업을 거부하며 대기열을 취소합니다. 실행 중인 OS 호출은 강제 종료할 수 없어 프로세스 종료가 지연될 수 있습니다.
-- `.\.venv\Scripts\python.exe -m pytest -W error tests/test_resolver.py tests/test_secure_transport.py`는 합성 조회와 격리된 루프백 TLS로 검증합니다. 검사 엔진·스케줄러 연동, 승인 목록 관리, 대기 호출 수와 TLS 실행기 제출량 제한, 배포망 송신 통제 및 종단 간 SSRF 검증은 남아 있습니다.
+- `.\.venv\Scripts\python.exe -m pytest -W error tests/test_resolver.py tests/test_secure_transport.py`는 합성 조회와 격리된 루프백 TLS로 검증합니다. 스케줄러 연동, 승인 목록 관리, 대기 호출 수와 TLS 실행기 제출량 제한, 배포망 송신 통제 및 종단 간 SSRF 검증은 남아 있습니다.
 
 ## 테스트
 

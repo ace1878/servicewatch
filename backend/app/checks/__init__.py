@@ -1,1 +1,1 @@
-"""HTTP check contracts and standalone TCP/TLS adapters without HTTP integration."""
+"""HTTP check contracts, engine and explicitly injected secure transport."""

@@ -2,6 +2,8 @@
 
 import asyncio
 import re
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from ipaddress import IPv6Address
 from urllib.parse import quote
@@ -10,11 +12,10 @@ from ..security.destination import Destination
 from ..security.url_policy import IPAddress
 from .adapters import _check_time
 from .connection import _validate_pin, connection_deadline
-from .contracts import ResponseHead, TransportFailure
+from .contracts import MAX_HEAD, ResponseHead, TransportFailure, validate_header_budget
 from .streams import ApplicationStream, open_stream
 
 
-MAX_HEAD = 32 * 1024
 MAX_STATUS_LINE = 4096
 MAX_FIELD_LINE = 8192
 MAX_FIELDS = 100
@@ -106,34 +107,45 @@ async def _read_head(stream: ApplicationStream, budget: int) -> HTTPHead:
             return HTTPHead(status, cursor, tuple(headers))
 
 
+@asynccontextmanager
+async def _response_head(
+    destination: Destination, address: IPAddress, *, deadline: float, max_header_bytes: int,
+) -> AsyncIterator[HTTPHead]:
+    """The caller owns the timeout scope. Yield at validation, before closing."""
+    validate_header_budget(max_header_bytes)
+    request = _request(destination, address)
+    _check_time(deadline)
+    stream = await open_stream(destination, address, deadline=deadline)
+    try:
+        _check_time(deadline)
+        await stream.write_all(request)
+        head = await _read_head(stream, max_header_bytes)
+        _check_time(deadline)
+        yield head
+    except BaseException as error:
+        try:
+            stream.close()
+        except (Exception, asyncio.CancelledError):
+            error.add_note("Stream cleanup failed.")
+        raise
+    stream.close()
+
+
 async def get_response_head(
     destination: Destination, address: IPAddress, *,
     deadline: float | None = None, max_header_bytes: int = MAX_HEAD,
 ) -> HTTPHead:
     """Own and close one stream. The caller supplies fresh approval and a single pin."""
-    if type(max_header_bytes) is not int or not 1 <= max_header_bytes <= MAX_HEAD:
-        raise ValueError("Expected a response head limit from 1 to 32768.")
     deadline = connection_deadline(deadline)
-    request = _request(destination, address)
-    _check_time(deadline)
     try:
         async with asyncio.timeout_at(deadline):
-            stream = await open_stream(destination, address, deadline=deadline)
-            try:
-                _check_time(deadline)
-                await stream.write_all(request)
-                head = await _read_head(stream, max_header_bytes)
-                _check_time(deadline)
-            except BaseException as error:
-                try:
-                    stream.close()
-                except (Exception, asyncio.CancelledError):
-                    error.add_note("Stream cleanup failed.")
-                raise
-            stream.close()
+            async with _response_head(
+                destination, address, deadline=deadline, max_header_bytes=max_header_bytes,
+            ) as head:
+                result = head
     except TimeoutError:
         failure = TransportFailure("timeout")
     else:
         _check_time(deadline)
-        return head
+        return result
     raise failure
