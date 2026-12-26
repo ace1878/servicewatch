@@ -19,6 +19,12 @@ class CheckResultRepository:
     async def get_by_id(self, result_id: int) -> CheckResult | None:
         return await self.session.get(CheckResult, result_id)
 
+    async def latest_schedule(self, monitor_id: int, config_generation: int) -> datetime | None:
+        return await self.session.scalar(select(CheckResult.scheduled_at).where(
+            CheckResult.monitor_id == monitor_id,
+            CheckResult.config_generation == config_generation,
+        ).order_by(CheckResult.scheduled_at.desc()).limit(1))
+
     async def get_by_schedule(
         self, monitor_id: int, config_generation: int, scheduled_at: datetime,
     ) -> CheckResult | None:

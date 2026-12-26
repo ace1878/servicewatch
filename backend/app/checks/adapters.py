@@ -3,6 +3,7 @@
 import asyncio
 import socket
 import ssl
+from contextvars import ContextVar
 from ipaddress import IPv4Address, IPv6Address
 
 from ..security.destination import Destination
@@ -48,7 +49,8 @@ class _SocketConnection:
     async def handshake(self, identity: TLSIdentity, deadline: float) -> None:
         loop = asyncio.get_running_loop()
         # Loading system trust can involve disk I/O. The worker never sees the socket.
-        context = await asyncio.to_thread(_client_context)
+        admission = tls_admission.get()
+        context = await asyncio.to_thread(_client_context) if admission is None else await admission.load(deadline)
         _check_time(deadline)
         if context.verify_mode != ssl.CERT_REQUIRED or not context.check_hostname:
             raise TransportFailure("tls_error")
@@ -86,6 +88,42 @@ def _client_context() -> ssl.SSLContext:
     context.hostname_checks_common_name = False
     context.keylog_filename = None
     return context
+
+
+class TLSAdmission:
+    """Per-dispatcher cap on unfinished trust loads in the owner loop's executor."""
+
+    def __init__(self, capacity: int) -> None:
+        self._slots = asyncio.BoundedSemaphore(capacity)
+        self._retired = False
+
+    async def load(self, deadline: float) -> ssl.SSLContext:
+        await self._slots.acquire()
+        try:
+            _check_time(deadline)
+            if self._retired:
+                raise RuntimeError("TLS admission retired.")
+            try:
+                job = asyncio.get_running_loop().run_in_executor(None, _client_context)
+            except Exception:
+                # Submission may already have queued work. Never replace the pool here.
+                self._retired = True
+                raise RuntimeError("TLS submission failed.") from None
+        except BaseException:
+            self._slots.release()
+            raise
+
+        def finished(done: asyncio.Future) -> None:
+            self._slots.release()
+            if not done.cancelled():
+                done.exception()
+
+        job.add_done_callback(finished)
+        # Cancellation detaches the waiter. Only terminal work returns its permit.
+        return await asyncio.shield(job)
+
+
+tls_admission = ContextVar[TLSAdmission | None]("tls_admission", default=None)
 
 
 class _TCPConnector:

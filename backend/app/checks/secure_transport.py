@@ -10,7 +10,7 @@ from ..security.destination import (
     Destination, ResolutionFailed, Resolver, UnapprovedOrigin, validate_destination,
 )
 from ..security.resolver import SystemResolver
-from ..security.url_policy import IPAddress, Origin, parse_target
+from ..security.url_policy import IPAddress, Origin, TargetURL, parse_target
 from .adapters import _check_time
 from .connection import connection_deadline
 from .contracts import MAX_HEAD, TransportFailure, validate_header_budget
@@ -89,6 +89,12 @@ class SecureTransport:
             pass
         raise RuntimeError("Origin approval lookup failed.")
 
+    def _approval_target(self, current: str) -> TargetURL:
+        return parse_target(current)
+
+    def _on_authorized(self) -> None:
+        """Synchronous checkpoint for scheduled checks only."""
+
     @asynccontextmanager
     async def get(
         self, url: str, *, max_header_bytes: int, follow_redirects: Literal[False],
@@ -104,9 +110,11 @@ class SecureTransport:
         _check_time(deadline)
         if current is None:
             raise UnapprovedOrigin
-        target = parse_target(current)
+        target = self._approval_target(current)
         if target != parse_target(url):
             raise UnapprovedOrigin
+        _check_time(deadline)
+        self._on_authorized()
         destination, address = await _approved_pin(url, frozenset({target.origin}), bound, deadline)
         async with _response_head(
             destination, address, deadline=deadline, max_header_bytes=max_header_bytes,

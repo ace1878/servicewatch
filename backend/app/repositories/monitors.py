@@ -1,3 +1,5 @@
+from datetime import datetime
+
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -23,6 +25,15 @@ class MonitorRepository:
 
     async def get_by_id(self, monitor_id: int) -> Monitor | None:
         return await self.session.get(Monitor, monitor_id)
+
+    async def due_ids(self, now: datetime, exclude: set[int], limit: int) -> list[int]:
+        """Discovery only. The worker must refresh under the monitor lock."""
+        validate_page(limit, 0)
+        due = func.coalesce(Monitor.next_check_at, Monitor.created_at)
+        query = select(Monitor.id).where(
+            Monitor.lifecycle == "active", due <= now, Monitor.id.not_in(exclude),
+        ).order_by(due, Monitor.id).limit(limit)
+        return list(await self.session.scalars(query))
 
     async def list_monitors(
         self, *, limit: int = 50, offset: int = 0, include_archived: bool = False,
