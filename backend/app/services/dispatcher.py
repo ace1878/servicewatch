@@ -11,6 +11,7 @@ from backend.app.repositories._validation import as_utc
 from backend.app.repositories.monitors import MonitorRepository
 from backend.app.security.resolver import SystemResolver
 
+from .approvals import approved_url
 from .monitoring import Approval, Disposition, MonitoringService
 
 
@@ -42,6 +43,13 @@ class Dispatcher:
         self._idle.set()
         self._closed = False
         self._shutdown: asyncio.Task[None] | None = None
+
+    @classmethod
+    def from_database(
+        cls, sessions: async_sessionmaker[AsyncSession], *, active: int = 5, waiting: int = 25,
+        clock: Callable[[], datetime] = _utc_now,
+    ) -> "Dispatcher":
+        return cls(sessions, approved_url, active=active, waiting=waiting, clock=clock)
 
     def _check_loop(self) -> None:
         if asyncio.get_running_loop() is not self._loop:

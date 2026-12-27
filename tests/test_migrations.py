@@ -28,7 +28,7 @@ def migration_config() -> Config:
 def test_orm_base_shares_metadata_without_creating_an_engine() -> None:
     assert issubclass(Base, DeclarativeBase)
     assert Base.metadata is Base.registry.metadata
-    assert set(Base.metadata.tables) == {"monitors", "check_results", "incidents", "monitor_url_versions"}
+    assert set(Base.metadata.tables) == {"monitors", "check_results", "incidents", "monitor_url_versions", "destination_approvals"}
     with patch("sqlalchemy.ext.asyncio.create_async_engine") as build:
         runpy.run_path(str(ROOT / "backend/app/models.py"))
     build.assert_not_called()
@@ -61,7 +61,8 @@ def test_migration_config_and_baseline(migration_config: Config) -> None:
     assert migration_config.get_main_option("sqlalchemy.url") is None
     assert Path(directory.dir).resolve() == ROOT / "migrations"
     assert Path(directory.dir, "script.py.mako").is_file()
-    assert directory.get_heads() == ["0004"]
+    assert directory.get_heads() == ["0005"]
+    assert directory.get_revision("0005").down_revision == "0004"
     assert directory.get_revision("0004").down_revision == "0003"
     head = directory.get_revision("0003")
     assert head is not None and head.down_revision == "0002"
@@ -86,7 +87,7 @@ def test_offline_uses_common_metadata_and_never_builds_engine(
         command.upgrade(migration_config, "0001", sql=True)
         baseline_sql = migration_config.output_buffer.getvalue()
         command.upgrade(migration_config, "0001:head", sql=True)
-        command.downgrade(migration_config, "0004:base", sql=True)
+        command.downgrade(migration_config, "0005:base", sql=True)
     build.assert_not_called()
     assert configure.call_count == 3
     for call in configure.call_args_list:
@@ -97,6 +98,7 @@ def test_offline_uses_common_metadata_and_never_builds_engine(
     assert "INSERT INTO alembic_version" in baseline_sql
     assert baseline_sql.count("CREATE TABLE") == 1
     assert "CREATE TABLE alembic_version" in baseline_sql and "'0001'" in baseline_sql
+    assert "CREATE TABLE destination_approvals" in sql and "DROP TABLE destination_approvals" in sql
     assert "CHECK (octet_length(url) <= 2048)" in sql
     assert "DROP CONSTRAINT ck_monitor_url_versions_url_length" in sql
     assert all(value not in sql for value in (url, "fixture-user", "fixture@secret", "fixture%40secret"))

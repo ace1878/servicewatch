@@ -21,6 +21,7 @@ from backend.app.repositories.incidents import IncidentRepository
 from backend.app.repositories.monitors import MonitorRepository
 from backend.app.services.dispatcher import Dispatcher
 from backend.app.services.monitors import MonitorService
+from approval_scenarios import verify_approvals
 from test_database_integration import local_database_url, managed_engine, run_integration
 from test_http_transport import OK, Script
 
@@ -55,12 +56,14 @@ def test_atomic_monitoring(local_database_url, tmp_path, monkeypatch):
                 async with managed_engine(isolated) as engine:
                     async with engine.connect() as current:
                         assert await current.scalar(text("SELECT current_database()")) == name
-                        assert await current.scalar(text("SELECT version_num FROM alembic_version")) == "0004"
+                        assert await current.scalar(text("SELECT version_num FROM alembic_version")) == "0005"
                     async with asyncio.timeout(45):
                         await exercise(engine, monkeypatch)
+                    async with asyncio.timeout(30):
+                        await verify_approvals(engine, monkeypatch)
                     assert engine.pool.checkedout() == 0
                 assert b"No new upgrade operations detected" in await cli("check")
-                print("Day 24 revision 0004, no drift, no sessions checked out.")
+                print("Revision 0005, no drift, no sessions checked out.")
             finally:
                 await conn.exec_driver_sql(f"DROP DATABASE {name}")
                 print("Dropped isolated database:", name)

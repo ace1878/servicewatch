@@ -113,6 +113,25 @@ class MonitorURLVersion(Base):
     )
 
 
+class DestinationApproval(Base):
+    __tablename__ = "destination_approvals"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["monitor_id", "url_version", "url_snapshot"],
+            ["monitor_url_versions.monitor_id", "monitor_url_versions.version", "monitor_url_versions.url"],
+            name="fk_approval_url", ondelete="RESTRICT",
+        ),
+        CheckConstraint("monitor_id > 0 AND url_version > 0", name="positive_identity"),
+        CheckConstraint("revoked_at IS NULL OR revoked_at >= approved_at", name="time_order"),
+    )
+
+    monitor_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    url_version: Mapped[int] = mapped_column(Integer, primary_key=True)
+    url_snapshot: Mapped[str] = mapped_column(Text)
+    approved_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
 class CheckResult(Base):
     __tablename__ = "check_results"
     __table_args__ = (

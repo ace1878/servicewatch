@@ -207,7 +207,8 @@ def test_alembic_migrates_temporary_database(
                 application_tables = {"monitors", "check_results", "incidents"}
                 legacy_tables = application_tables | {"alembic_version"}
                 current_tables = legacy_tables | {"monitor_url_versions"}
-                assert "0004 (head)" in await cli("heads")
+                head_tables = current_tables | {"destination_approvals"}
+                assert "0005 (head)" in await cli("heads")
                 assert "Parent: 0003" in await cli("show", "0004")
                 assert "Parent: 0002" in await cli("show", "0003")
                 assert "Rev: 0001" in await cli("show", "0001")
@@ -259,11 +260,9 @@ def test_alembic_migrates_temporary_database(
                     return
 
                 await cli("upgrade", "0004")
-                assert "0004 (head)" in await cli("current")
+                assert (await cli("current")).strip() == "0004"
                 assert await revision_state() == (current_tables, ["0004"])
                 async with managed_engine(temporary_url) as engine:
-                    async with engine.connect() as data_connection:
-                        await inspect_core_schema(data_connection)
                     assert await version_rows(engine) == legacy_versions
                     installed = await version_catalog(engine)
                     assert "octet_length(url) <= 2048" in installed.pop("ck_monitor_url_versions_url_length")
@@ -280,6 +279,25 @@ def test_alembic_migrates_temporary_database(
                         await verify_monitor_api(engine, dsn, monkeypatch)
                     before_repeat = await core_rows(engine)
                     versions = await version_rows(engine)
+                await cli("upgrade", "0005")
+                assert await revision_state() == (head_tables, ["0005"])
+                async with managed_engine(temporary_url) as engine, engine.begin() as conn:
+                    assert await conn.scalar(text("SELECT count(*) FROM destination_approvals")) == 0
+                    await inspect_core_schema(conn)
+                    await conn.execute(text("""
+                        INSERT INTO destination_approvals (monitor_id, url_version, url_snapshot, approved_at)
+                        SELECT id, url_version, url, now() FROM monitors LIMIT 1
+                    """))
+                    assert await conn.scalar(text("SELECT count(*) FROM destination_approvals")) == 1
+                await cli("downgrade", "0004")
+                assert await revision_state() == (current_tables, ["0004"])
+                async with managed_engine(temporary_url) as engine:
+                    assert await core_rows(engine) == before_repeat
+                    assert await version_rows(engine) == versions
+                await cli("upgrade", "0005")
+                async with managed_engine(temporary_url) as engine, engine.connect() as conn:
+                    assert await conn.scalar(text("SELECT count(*) FROM destination_approvals")) == 0
+                print("0004 -> 0005 -> 0004 -> 0005 preserved core and history. Zero grants after upgrade.")
                 assert "No new upgrade operations detected" in await cli("check")
 
                 await cli("upgrade", "head")
@@ -299,7 +317,7 @@ def test_alembic_migrates_temporary_database(
                     assert await version_rows(engine) == versions
                     await verify_truncate_guard(engine)
                 await cli("upgrade", "head")
-                assert await revision_state() == (current_tables, ["0004"])
+                assert await revision_state() == (head_tables, ["0005"])
                 async with managed_engine(temporary_url) as engine:
                     assert await core_rows(engine) == before_repeat
                     assert await version_rows(engine) == versions
@@ -309,7 +327,7 @@ def test_alembic_migrates_temporary_database(
                     await assert_version_objects_absent(engine)
                     assert await core_rows(engine) == before_repeat
                 await cli("upgrade", "head")
-                assert await revision_state() == (current_tables, ["0004"])
+                assert await revision_state() == (head_tables, ["0005"])
                 async with managed_engine(temporary_url) as engine:
                     assert await core_rows(engine) == before_repeat
                     await verify_backfill(engine)
@@ -319,7 +337,7 @@ def test_alembic_migrates_temporary_database(
                 assert (await cli("current")).strip() == "0001"
                 assert await revision_state() == ({"alembic_version"}, ["0001"])
                 await cli("upgrade", "head")
-                assert await revision_state() == (current_tables, ["0004"])
+                assert await revision_state() == (head_tables, ["0005"])
                 await cli("downgrade", "base")
                 assert not (await cli("current")).strip()
                 tables, revisions = await revision_state()
@@ -334,7 +352,7 @@ def test_alembic_migrates_temporary_database(
                 for sql in (limited, partial, down):
                     assert "DROP CONSTRAINT ck_monitor_url_versions_url_length" in sql
                 assert limited.count("DROP ") == 1
-                assert up.count("CREATE TABLE") == 5 and "WHERE closed_at IS NULL" in up
+                assert up.count("CREATE TABLE") == 6 and "WHERE closed_at IS NULL" in up
                 for fragment in (
                     "CREATE TABLE monitor_url_versions", "LOCK TABLE monitors", "FROM check_results",
                     "FROM incidents", "INSERT INTO monitor_url_versions", "DEFERRABLE INITIALLY DEFERRED",
@@ -554,7 +572,7 @@ async def inspect_core_schema(connection: AsyncConnection) -> None:
         SELECT table_name, column_name, data_type, is_nullable,
                column_default, is_identity, identity_generation
         FROM information_schema.columns
-        WHERE table_schema = 'public' AND table_name IN ('monitors', 'check_results', 'incidents', 'monitor_url_versions')
+        WHERE table_schema = 'public' AND table_name IN ('monitors', 'check_results', 'incidents', 'monitor_url_versions', 'destination_approvals')
         ORDER BY table_name, ordinal_position
     """))
     actual_columns = {(row.table_name, row.column_name): row for row in columns}
@@ -579,7 +597,7 @@ async def inspect_core_schema(connection: AsyncConnection) -> None:
         FROM pg_constraint AS c
         JOIN pg_class AS rel ON rel.oid = c.conrelid
         JOIN pg_namespace AS ns ON ns.oid = rel.relnamespace
-        WHERE ns.nspname = 'public' AND rel.relname IN ('monitors', 'check_results', 'incidents', 'monitor_url_versions')
+        WHERE ns.nspname = 'public' AND rel.relname IN ('monitors', 'check_results', 'incidents', 'monitor_url_versions', 'destination_approvals')
               AND c.contype IN ('p', 'f', 'u', 'c')
         ORDER BY rel.relname, c.conname
     """))
@@ -597,14 +615,14 @@ async def inspect_core_schema(connection: AsyncConnection) -> None:
     indexes = await connection.execute(text("""
         SELECT indexname, indexdef
         FROM pg_indexes
-        WHERE schemaname = 'public' AND tablename IN ('monitors', 'check_results', 'incidents', 'monitor_url_versions')
+        WHERE schemaname = 'public' AND tablename IN ('monitors', 'check_results', 'incidents', 'monitor_url_versions', 'destination_approvals')
         ORDER BY indexname
     """))
     definitions = {name: definition for name, definition in indexes}
     assert definitions.keys() == (
         {idx.name for table in Base.metadata.tables.values() for idx in table.indexes}
         | {"pk_monitors", "pk_check_results", "pk_incidents", "uq_check_results_monitor_id_config_generation_scheduled_at"}
-        | {"pk_monitor_url_versions", "uq_monitor_url_versions_monitor_id_version_url"}
+        | {"pk_monitor_url_versions", "uq_monitor_url_versions_monitor_id_version_url", "pk_destination_approvals"}
     )
     assert "CREATE UNIQUE INDEX" in definitions["uq_incidents_open_monitor"]
     assert "closed_at IS NULL" in definitions["uq_incidents_open_monitor"]
