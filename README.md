@@ -4,7 +4,7 @@ A web service and API monitoring platform for tracking availability, response ti
 
 ## 현재 개발 상태
 
-v1.0.0을 향한 초기 개발 단계입니다. FastAPI에서 생존 상태 API와 개발·테스트용 모니터링 조회 API를 제공합니다. 생존 상태 API는 프로세스가 HTTP 요청에 응답할 수 있는지만 확인합니다. 별도 모니터 루프에서 호출할 수 있는 검사 실행·결과 기록 코어를 제공합니다. FastAPI는 검사를 자동 실행하지 않습니다.
+v1.0.0을 향한 초기 개발 단계입니다. FastAPI에서 생존 상태 API와 개발·테스트용 모니터링 조회 API를 제공합니다. 생존 상태 API는 프로세스가 HTTP 요청에 응답할 수 있는지만 확인합니다. FastAPI에서 반복 검사를 명시적으로 켤 수 있습니다. 기본값은 꺼짐입니다.
 
 ## 설치
 
@@ -29,6 +29,8 @@ py -3.14 -m venv .venv
 | `SERVICEWATCH_ENV` | `development` | `development`, `test`, `production` |
 | `SERVICEWATCH_LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL` |
 | `SERVICEWATCH_DATABASE_URL` | `None` | 호스트와 데이터베이스 이름이 있는 PostgreSQL URL |
+| `SERVICEWATCH_MONITORING_ENABLED` | `false` | 지정한 단일 프로세스에서만 `true`로 설정 |
+| `SERVICEWATCH_MONITORING_POLL_SECONDS` | `5` | 한 묶음 처리 후 대기할 초, 1~300 사이의 유한한 수 |
 
 FastAPI는 시작할 때 설정을 검증합니다. 우선순위는 **운영체제 환경 변수 → `.env` → 기본값**입니다. `.env`는 서버를 실행한 현재 디렉터리에서만 찾으므로 아래 명령은 저장소 루트에서 실행합니다.
 
@@ -79,7 +81,7 @@ $env:SERVICEWATCH_DATABASE_URL = 'postgresql://demo_user:demo_password@db.exampl
 
 `backend.app.database.create_database_engine(settings)`는 `postgresql://`과 `postgresql+psycopg://`를 비동기 psycopg 엔진으로 구성합니다. `postgresql+asyncpg://`는 설정 검증을 통과할 수 있지만 엔진 생성 단계에서는 지원하지 않습니다. URL의 호스트 위치에 여러 호스트를 직접 나열하거나 엔진 플러그인 옵션을 지정하는 형식도 지원하지 않습니다.
 
-설치 명령은 SQLAlchemy의 `asyncio` extra와 동기 코드 및 비동기 코드 사이를 연결하는 `greenlet`을 함께 설치합니다. FastAPI는 시작 시 URL이 설정된 경우에만 엔진과 세션 팩토리를 만들고, 종료 시 엔진을 정리합니다. 첫 DB 요청 전까지는 연결하지 않습니다. URL 미설정 상태에서도 `/health/live`는 기존대로 응답하며, DB 세션이 필요한 요청은 HTTP 503을 반환합니다.
+설치 명령은 SQLAlchemy의 `asyncio` extra와 동기 코드 및 비동기 코드 사이를 연결하는 `greenlet`을 함께 설치합니다. FastAPI는 시작 시 URL이 설정된 경우에만 엔진과 세션 팩토리를 만들고, 종료 시 엔진을 정리합니다. 첫 DB 요청 전까지는 연결하지 않습니다. 워커가 꺼져 있으면 URL 미설정 상태에서도 `/health/live`는 기존대로 응답하며, DB 세션이 필요한 요청은 HTTP 503을 반환합니다.
 
 라우트의 매개변수에 `session: DatabaseSession`을 선언하면 요청마다 독립적인 세션을 받습니다. 세션은 응답을 보내기 전에 닫히고, 열린 트랜잭션은 롤백됩니다. 의존성은 자동으로 커밋하지 않습니다. 쓰기 작업은 `async with session.begin():` 안에서 실행하거나 호출 코드에서 `await session.commit()`과 필요한 롤백을 명시합니다.
 
@@ -219,7 +221,7 @@ curl.exe "http://127.0.0.1:8000/api/v1/monitors/1/check-results?url_version=1&st
 curl.exe "http://127.0.0.1:8000/api/v1/monitors/1/incidents"
 ```
 
-오류는 `detail` 문자열로 반환합니다. 잘못된 입력은 400, 없는 대상은 404, DB 미설정·작업 실패는 503, 예상하지 못한 내부 오류는 500입니다. 관리자 인증과 승인 관리 API, 쓰기 API, 자동 주기 실행과 알림은 아직 제공하지 않습니다. 외부 공개 전 인증과 배포 계층 로그 정책도 필요합니다.
+오류는 `detail` 문자열로 반환합니다. 잘못된 입력은 400, 없는 대상은 404, DB 미설정·작업 실패는 503, 예상하지 못한 내부 오류는 500입니다. 관리자 인증과 승인 관리 API, 쓰기 API와 알림은 아직 제공하지 않습니다. 외부 공개 전 인증과 배포 계층 로그 정책도 필요합니다.
 
 ## HTTP 검사 엔진 코어
 
@@ -250,9 +252,26 @@ outcome = await check_http(CheckRequest(url), transport)
 
 `.\.venv\Scripts\python.exe -m pytest -W error tests/test_monitoring_transport.py`는 합성 DNS, 제어한 단조 시계, 격리된 루프백 TLS로 엔진을 검증합니다.
 
+### 반복 검사 워커
+
+전용 DB를 `0005`까지 업그레이드하고 위의 DB URL을 설정한 다음 지정한 **한 프로세스**의 PowerShell에서만 다음을 적용하고 서버를 실행합니다.
+
+```powershell
+$env:SERVICEWATCH_MONITORING_ENABLED = 'true'
+$env:SERVICEWATCH_MONITORING_POLL_SECONDS = '5'
+```
+
+- 기본값은 비활성입니다. 활성화하면 DB 설정이 필수입니다. FastAPI lifespan에서 세션 팩토리 생성 후 같은 루프에 일회용 `MonitoringWorker`와 DB 승인 기반 디스패처를 만듭니다. 시작 시 DB 연결 성공을 보장하지 않습니다. 가져오기만 해서는 실행되지 않습니다.
+- 첫 조회는 시작 직후 예약합니다. 한 번의 조회와 접수한 검사 전체가 끝난 뒤 이벤트 루프의 단조 시계로 설정한 시간을 기다립니다. 검사별 주기는 기존 예약으로 정합니다. 느린 묶음은 다음 조회를 늦추며 밀린 조회를 몰아서 실행하지 않습니다.
+- 매 검사마다 현재 URL 버전의 명시적 승인을 확인합니다. 미승인 대상은 송신하지 않습니다. 결과 반영 전 재검증과 같은 버전 내 철회 후 재승인의 한계는 그대로입니다.
+- 조회 중 DB 연결·풀 대기 등 일시적 운영 오류는 정해진 간격 후 다시 조회합니다. 개별 검사 내부 오류는 민감한 내용 없이 기록하고 다음 묶음을 계속합니다. 예상 밖 조회 오류는 로그를 남기고 워커를 종료하며 lifespan 종료 때 오류를 전달합니다. 생존 API는 워커 상태를 보증하지 않습니다.
+- 소유 루프에서만 시작과 종료가 가능합니다. 중복 시작과 재시작을 거부합니다. 종료 시 대기를 깨우고 새 주기를 막은 뒤 이미 시작한 조회와 그 묶음의 대기·실행 작업을 마칩니다. 종료 호출자 취소는 정리 후 전파합니다. DNS 실행기를 루프 밖에서 합류시키고 남은 TLS 작업을 기다린 뒤 DB 엔진을 정리합니다. 기본 실행기는 루프 소유입니다.
+- 30초 후에도 종료 중이면 경고하고 계속 기다립니다. DB 잠금과 네이티브 DNS·TLS 작업을 강제로 끝낼 수 없습니다. 정리가 실패하면 같은 앱의 교체 실행을 차단합니다. 강제 종료 시 예약 공백이 생길 수 있습니다.
+- Uvicorn 워커 여러 개, 복제본, 독립 프로세스에서 동시에 켜면 각각 검사할 수 있습니다. 프로세스 간 리더 선출이나 중복 방지를 보장하지 않습니다. 별도 수동 루프와 병행하지 마세요.
+
 ### 예약 검사와 원자적 기록
 
-별도 모니터 프로세스의 이벤트 루프 하나에서 `backend.app.services.dispatcher.Dispatcher.from_database(sessions)` 하나를 유지합니다. 이 팩토리는 `backend.app.services.approvals.approved_url`을 연결합니다. 테스트나 별도 신뢰 제공자는 기존 `Dispatcher(sessions, approval)`로 주입할 수 있습니다. `sessions`는 비동기 세션 팩토리입니다. 소유자는 예약 시각에 맞춰 `await dispatcher.dispatch_due()`를 호출하고 반환된 대상 ID별 태스크의 결과와 예외를 확인합니다. 자동 반복 루프나 다중 프로세스 리더 선출은 제공하지 않습니다.
+수동 실행 시 지정된 이벤트 루프에서 `backend.app.services.dispatcher.Dispatcher.from_database(sessions)` 하나를 유지합니다. 이 팩토리는 `backend.app.services.approvals.approved_url`을 연결합니다. 테스트나 별도 신뢰 제공자는 기존 `Dispatcher(sessions, approval)`로 주입할 수 있습니다. `sessions`는 비동기 세션 팩토리입니다. 소유자는 예약 시각에 맞춰 `await dispatcher.dispatch_due()`를 호출하고 반환된 대상 ID별 태스크의 결과와 예외를 확인합니다. 수동 소유자도 종료 시 디스패처를 정리하세요.
 
 - 한 번에 진행 중인 조회는 하나입니다. 실행 최대 5건, 대기 최대 25건으로 설정을 낮출 수 있습니다. 조회부터 남은 자리만큼 제한하고 대상별 대기·실행을 합쳐 한 건만 허용합니다. 포화 시 새 태스크를 만들지 않고 다음 조회로 미룹니다.
 - 워커가 대상 행을 잠그고 활성 여부와 예정 시각을 다시 확인합니다. 첫 예정 시각이 비어 있으면 등록 시각을 씁니다. ID·버전·원본 URL·세대·예정 시각·주기·다음 예약·검사 설정을 불변 값으로 캡처하고 다음 예약을 획득 시각에서 한 주기 뒤로 옮깁니다. 밀린 주기를 반복하지 않습니다. 다음 예약 값은 더 새 실행이 이전 실행을 대체했는지 확인하는 데 씁니다.

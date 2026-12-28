@@ -83,6 +83,11 @@ class SystemResolver:
                 ready.set()
             self._pool.shutdown(wait=False, cancel_futures=True)
 
+    async def retire(self) -> None:
+        """After consumers drain, join even lookups whose callers timed out."""
+        self.close()
+        await asyncio.to_thread(self._pool.shutdown, wait=True, cancel_futures=True)
+
     def _finish(self, ready: asyncio.Event) -> None:
         self._pending.remove(ready)
         self._space.set()

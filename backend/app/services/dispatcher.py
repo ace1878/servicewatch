@@ -106,6 +106,12 @@ class Dispatcher:
             self._shutdown = self._loop.create_task(self._drain())
         await asyncio.shield(self._shutdown)
 
+    async def retire(self) -> None:
+        """Final worker teardown also waits for detached native operations."""
+        await self.aclose()
+        await self._service.resolver.retire()
+        await self._tls.drain()
+
     async def _drain(self) -> None:
         await self._idle.wait()
         for monitor_id, task in self._tasks.items():

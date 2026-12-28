@@ -41,6 +41,12 @@ def _is_postgres_url(value: str) -> bool:
     return True
 
 
+def poll_seconds(value: object) -> float:
+    if type(value) not in (int, float) or not 1 <= value <= 300:
+        raise ValueError("Expected a monitoring interval of 1 to 300 seconds.")
+    return float(value)
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_prefix="SERVICEWATCH_",
@@ -55,6 +61,13 @@ class Settings(BaseSettings):
     env: Literal["development", "test", "production"] = "development"
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
     database_url: SecretStr | None = None
+    monitoring_enabled: bool = False
+    monitoring_poll_seconds: float = 5.0
+
+    @field_validator("monitoring_poll_seconds", mode="before")
+    @classmethod
+    def validate_poll(cls, value: object) -> float:
+        return poll_seconds(float(value) if isinstance(value, str) else value)
 
     @field_validator("database_url", mode="wrap")
     @classmethod

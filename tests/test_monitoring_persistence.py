@@ -19,11 +19,14 @@ from backend.app.checks.engine import current_check_deadline
 from backend.app.models import CheckResult, Incident, Monitor
 from backend.app.repositories.incidents import IncidentRepository
 from backend.app.repositories.monitors import MonitorRepository
+from backend.app.services.approvals import ApprovalService
 from backend.app.services.dispatcher import Dispatcher
 from backend.app.services.monitors import MonitorService
+from backend.app.services.worker import MonitoringWorker
 from approval_scenarios import verify_approvals
 from test_database_integration import local_database_url, managed_engine, run_integration
 from test_http_transport import OK, Script
+from test_resolver import URL as DNS_URL, V4
 
 
 URL = "https://8.8.8.8/probe"
@@ -61,6 +64,8 @@ def test_atomic_monitoring(local_database_url, tmp_path, monkeypatch):
                         await exercise(engine, monkeypatch)
                     async with asyncio.timeout(30):
                         await verify_approvals(engine, monkeypatch)
+                    async with asyncio.timeout(25):
+                        await exercise_worker(engine, monkeypatch)
                     assert engine.pool.checkedout() == 0
                 assert b"No new upgrade operations detected" in await cli("check")
                 print("Revision 0005, no drift, no sessions checked out.")
@@ -69,6 +74,81 @@ def test_atomic_monitoring(local_database_url, tmp_path, monkeypatch):
                 print("Dropped isolated database:", name)
 
     run_integration(check())
+
+
+async def exercise_worker(engine, monkeypatch):
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    # Earlier than all other fixture schedules in this disposable DB.
+    now = datetime(2010, 1, 1, tzinfo=UTC)
+    async with sessions.begin() as session:
+        target = await MonitorService(session).create("worker", DNS_URL)
+        mid = target.id
+        target.next_check_at = now
+
+    async def cycle(cancel=False):
+        nonlocal now
+        owner = Dispatcher.from_database(sessions, clock=lambda: now)
+        worker = MonitoringWorker(sessions, 5)
+        idle, flushed = asyncio.Event(), asyncio.Event()
+        add = IncidentRepository.add
+
+        async def after_insert(repo, incident):
+            await add(repo, incident)
+            await repo.session.flush()
+            assert cancel
+            flushed.set()
+            async with asyncio.timeout(5):
+                await asyncio.Future()
+
+        async def delay():
+            idle.set()
+            await worker._stop.wait()
+
+        with (
+            patch.object(Dispatcher, "from_database", return_value=owner),
+            patch.object(worker, "_poll_delay", delay),
+            patch.object(IncidentRepository, "add", after_insert),
+        ):
+            await worker.start()
+            try:
+                if cancel:
+                    await flushed.wait()
+                    task = owner._tasks[mid]
+                    task.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await task
+                await idle.wait()
+            finally:
+                await worker.aclose()
+        assert worker.released and not owner._tasks and engine.pool.checkedout() == 0
+        now += STEP
+
+    script = Script(monkeypatch, OK + b"\r\n", b"HTTP/1.1 503 Down\r\n\r\n")
+    with patch("socket.getaddrinfo", return_value=[V4]) as dns:
+        await cycle()
+        assert not dns.called and not script.opens
+        async with sessions.begin() as session:
+            assert await ApprovalService(session).approve(mid, 1)
+        await cycle()
+        async with sessions.begin() as session:
+            current = await session.get(Monitor, mid)
+            assert current.status == "up" and current.last_valid_check_at is not None
+            last = current.last_valid_check_at
+            assert current.consecutive_successes == 1
+            current.consecutive_successes = 0
+            current.consecutive_failures = 2
+        await cycle(cancel=True)
+        assert dns.call_count == script.closes == len(script.opens) == 2
+    async with sessions() as session:
+        current = await session.get(Monitor, mid)
+        assert current.status == "up" and current.consecutive_failures == 2
+        assert current.last_valid_check_at == last
+        rows = await session.scalars(select(CheckResult.result).where(
+            CheckResult.monitor_id == mid,
+        ).order_by(CheckResult.scheduled_at))
+        assert list(rows) == ["blocked", "success"]
+        assert await session.scalar(select(Incident).where(Incident.monitor_id == mid)) is None
+    print("Worker blocked without DNS, approved success, cancelled incident flush rolled back. Pool empty.")
 
 
 async def exercise(engine, monkeypatch):

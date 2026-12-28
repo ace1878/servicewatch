@@ -96,6 +96,14 @@ class TLSAdmission:
     def __init__(self, capacity: int) -> None:
         self._slots = asyncio.BoundedSemaphore(capacity)
         self._retired = False
+        self._pending: set[asyncio.Future] = set()
+
+    async def drain(self) -> None:
+        """Called only after dispatcher admission and all consumers have stopped."""
+        if self._pending:
+            await asyncio.wait(tuple(self._pending))
+        if self._retired:
+            raise RuntimeError("TLS submission state unknown.")
 
     async def load(self, deadline: float) -> ssl.SSLContext:
         await self._slots.acquire()
@@ -113,7 +121,10 @@ class TLSAdmission:
             self._slots.release()
             raise
 
+        self._pending.add(job)
+
         def finished(done: asyncio.Future) -> None:
+            self._pending.remove(done)
             self._slots.release()
             if not done.cancelled():
                 done.exception()
