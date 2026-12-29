@@ -23,6 +23,7 @@ from backend.app.services.approvals import ApprovalService
 from backend.app.services.dispatcher import Dispatcher
 from backend.app.services.monitors import MonitorService
 from backend.app.services.worker import MonitoringWorker
+from admin_scenarios import verify_admin
 from approval_scenarios import verify_approvals
 from test_database_integration import local_database_url, managed_engine, run_integration
 from test_http_transport import OK, Script
@@ -66,6 +67,8 @@ def test_atomic_monitoring(local_database_url, tmp_path, monkeypatch):
                         await verify_approvals(engine, monkeypatch)
                     async with asyncio.timeout(25):
                         await exercise_worker(engine, monkeypatch)
+                    async with asyncio.timeout(30):
+                        await verify_admin(engine, monkeypatch)
                     assert engine.pool.checkedout() == 0
                 assert b"No new upgrade operations detected" in await cli("check")
                 print("Revision 0005, no drift, no sessions checked out.")

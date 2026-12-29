@@ -1,5 +1,6 @@
 """Read the existing 0004 migration fixtures through the real ASGI app."""
 
+from secrets import token_hex
 from datetime import UTC, datetime, timedelta
 
 from httpx2 import ASGITransport, AsyncClient
@@ -36,9 +37,12 @@ async def verify_monitor_api(engine: AsyncEngine, dsn: str, monkeypatch) -> None
         statements.append(statement.upper().split())
 
     with monkeypatch.context() as scoped:
+        token = token_hex(32)
+        scoped.setenv("SERVICEWATCH_ADMIN_TOKEN", token)
         scoped.setenv("SERVICEWATCH_ENV", "test")
         scoped.setenv("SERVICEWATCH_DATABASE_URL", dsn + "&options=-c%20timezone%3DAsia%2FSeoul")
         async with lifespan(app), AsyncClient(transport=ASGITransport(app=app), base_url="http://localhost") as client:
+            client.headers["Authorization"] = "Bearer " + token
             factory = app.state.database_session_factory
             api_engine = factory.kw["bind"]
             async with api_engine.connect() as conn:

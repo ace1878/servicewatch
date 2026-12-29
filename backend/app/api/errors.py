@@ -1,3 +1,6 @@
+import logging
+from secrets import compare_digest
+
 from fastapi import HTTPException, Request
 from fastapi.dependencies.utils import request_params_to_args
 from fastapi.exceptions import RequestValidationError
@@ -14,6 +17,8 @@ class ErrorResponse(BaseModel):
 
 
 RESPONSES = {
+    401: {"model": ErrorResponse, "description": "Administrator credentials required."},
+    409: {"model": ErrorResponse, "description": "Monitor state conflict."},
     400: {"model": ErrorResponse, "description": "Invalid request parameters."},
     404: {"model": ErrorResponse, "description": "Monitor not found or API unavailable outside development/test."},
     503: {"model": ErrorResponse, "description": "Database not configured or operation failed."},
@@ -30,6 +35,11 @@ class MonitoringRoute(APIRoute):
         settings = getattr(scope["app"].state, "settings", None)
         if type(settings) is not Settings or getattr(settings, "env", None) not in ("development", "test"):
             raise HTTPException(404, "Not Found")
+        token = settings.admin_token
+        headers = [v for k, v in scope["headers"] if k.lower() == b"authorization"]
+        if (token is None or len(headers) != 1 or headers[0][:7].lower() != b"bearer "
+                or not compare_digest(headers[0][7:], token.get_secret_value().encode("ascii"))):
+            raise HTTPException(401, "Authentication required.", headers={"WWW-Authenticate": "Bearer"})
         try:
             await super().handle(scope, receive, send)
         except SQLAlchemyError:
@@ -48,6 +58,10 @@ class MonitoringRoute(APIRoute):
                 # Missing DB configuration can precede FastAPI's path/query validation.
                 if exc.status_code == 404 and exc.detail == "Monitor not found.":
                     raise
+                if exc.status_code == 409 and exc.detail == "Monitor state conflict.":
+                    raise
+                if exc.status_code == 400:
+                    return JSONResponse({"detail": "Invalid request parameters."}, status_code=400)
                 if exc.status_code != 503:
                     return JSONResponse({"detail": "Internal server error."}, status_code=500)
                 fields = self.dependant
@@ -60,6 +74,7 @@ class MonitoringRoute(APIRoute):
             except SQLAlchemyError:
                 raise  # Let the function-scoped session close and translate the error.
             except Exception:
+                logging.getLogger("servicewatch.api").error("Internal monitoring API failure.")
                 return JSONResponse({"detail": "Internal server error."}, status_code=500)
             return JSONResponse({"detail": "Invalid request parameters."}, status_code=400)
 

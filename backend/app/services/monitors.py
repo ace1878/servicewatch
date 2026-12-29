@@ -16,6 +16,10 @@ def _utc_now() -> datetime:
     return datetime.now(UTC)
 
 
+class MonitorConflict(ValueError):
+    """The current monitor state does not allow the requested change."""
+
+
 class MonitorService:
     """Use approved URLs inside a caller-owned transaction. Let errors abort it."""
 
@@ -41,13 +45,59 @@ class MonitorService:
     ) -> list[Monitor]:
         return await self.monitors.list_monitors(limit=limit, offset=offset, include_archived=include_archived)
 
+    async def configure(self, monitor_id: int, name: str, interval_seconds: int) -> Monitor:
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("Invalid monitor name.")
+        if type(interval_seconds) is not int or not 30 <= interval_seconds <= _MAX_INTEGER:
+            raise ValueError("Invalid interval.")
+        monitor = await self._editable(monitor_id)
+        if (name, interval_seconds) != (monitor.name, monitor.interval_seconds):
+            self._advance(monitor)
+            monitor.name = name
+            if monitor.interval_seconds != interval_seconds:
+                monitor.interval_seconds = interval_seconds
+                monitor.next_check_at = as_utc(self.clock()) if monitor.lifecycle == "active" else None
+            await self.session.flush()
+        return monitor
+
+    async def set_lifecycle(self, monitor_id: int, state: str) -> Monitor:
+        if state not in ("active", "paused", "archived"):
+            raise ValueError("Invalid lifecycle.")
+        monitor = await self._editable(monitor_id)
+        if state == monitor.lifecycle:
+            return monitor
+        now = as_utc(self.clock())
+        self._advance(monitor)
+        monitor.lifecycle = state
+        monitor.next_check_at = now if state == "active" else None
+        if state == "archived":
+            incident = await self.incidents.get_open_for_monitor(monitor_id)
+            if incident is not None:
+                if now < as_utc(incident.opened_at):
+                    raise MonitorConflict("Archive cannot precede incident opening.")
+                await self.incidents.close(incident.id, now, "monitor_archived")
+        await self.session.flush()
+        return monitor
+
+    @staticmethod
+    def _advance(monitor: Monitor) -> None:
+        if monitor.config_generation >= _MAX_INTEGER:
+            raise MonitorConflict("Configuration generation exhausted.")
+        monitor.config_generation += 1
+
+    async def _editable(self, monitor_id: int) -> Monitor:
+        monitor = await self.monitors.get_for_update(monitor_id)
+        if monitor is None or monitor.lifecycle == "archived":
+            raise MonitorConflict("Monitor unavailable.")
+        return monitor
+
     async def change_url(self, monitor_id: int, approved_url: str) -> Monitor:
         validate_url(approved_url)
         monitor = await self.monitors.get_for_update(monitor_id)
         if monitor is None:
             raise ValueError("Monitor does not exist.")
         if monitor.lifecycle == "archived":
-            raise ValueError("Cannot change an archived monitor.")
+            raise MonitorConflict("Cannot change an archived monitor.")
         if monitor.url == approved_url:
             return monitor
 
@@ -55,11 +105,11 @@ class MonitorService:
         highest = await self.monitors.highest_url_version(monitor_id)
         version = max(monitor.url_version, highest or 0) + 1
         if version > _MAX_INTEGER or monitor.config_generation >= _MAX_INTEGER:
-            raise ValueError("URL version or configuration generation exhausted.")
+            raise MonitorConflict("URL version or configuration generation exhausted.")
 
         incident = await self.incidents.get_open_for_monitor(monitor_id)
         if incident is not None and changed_at < as_utc(incident.opened_at):
-            raise ValueError("URL change cannot precede incident opening.")
+            raise MonitorConflict("URL change cannot precede incident opening.")
 
         await self.monitors.add_url_version(monitor_id, version, approved_url)
         monitor.url = approved_url

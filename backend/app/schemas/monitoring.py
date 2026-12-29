@@ -38,6 +38,42 @@ TimeFilter = Annotated[UTCInstant, BeforeValidator(_timestamp)]
 Failure = Literal["http_status", "dns_error", "connection_error", "tls_error", "timeout", "header_limit"]
 
 
+class Mutation(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+def _name(value: str) -> str:
+    if not value.strip() or not value.isprintable():
+        raise ValueError("Invalid name.")
+    return value
+
+
+class Configuration(Mutation):
+    name: Annotated[str, Field(min_length=1, max_length=200), AfterValidator(_name)]
+    interval_seconds: Annotated[int, Field(ge=30, le=2**31 - 1)]
+
+
+class Target(Mutation):
+    url: Annotated[str, Field(min_length=1, max_length=2048)]
+
+
+class CreateMonitor(Configuration, Target):
+    interval_seconds: Annotated[int, Field(ge=30, le=2**31 - 1)] = 60
+
+
+class Lifecycle(Mutation):
+    lifecycle: Literal["active", "paused", "archived"]
+
+
+class Approval(Mutation):
+    url_version: Annotated[int, Field(ge=1, le=2**31 - 1)]
+    approved: bool
+
+
+class ApprovalState(Approval):
+    effective: bool
+
+
 class Pagination(BaseModel):
     limit: Annotated[int, Field(ge=1, le=100), BeforeValidator(_decimal)] = 50
     offset: Annotated[int, Field(ge=0, le=2**63 - 1), BeforeValidator(_decimal)] = 0

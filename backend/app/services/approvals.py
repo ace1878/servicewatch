@@ -12,13 +12,21 @@ from backend.app.security.ip_policy import ForbiddenAddress, require_public
 from backend.app.security.url_policy import InvalidURL, parse_target
 
 
+class ApprovalConflict(ValueError):
+    """The current monitor state does not allow the requested change."""
+
+
+class ApprovalUnavailable(RuntimeError):
+    """Sanitized failure of the backing store."""
+
+
 def _validate_ids(monitor_id: int, version: int) -> None:
     if (type(monitor_id) is not int or not 0 < monitor_id < 2**63
             or type(version) is not int or not 0 < version < 2**31):
         raise ValueError("Invalid monitor ID or URL version.")
 
 
-def _allowed(url: str) -> bool:
+def allowed_target(url: str) -> bool:
     try:
         target = parse_target(url)
         if not isinstance(target.host, str):
@@ -38,8 +46,8 @@ async def approved_url(session: AsyncSession, monitor_id: int, url_version: int)
     except SQLAlchemyError:
         pass
     else:
-        return url if url is not None and _allowed(url) else None
-    raise RuntimeError("Approval lookup failed.")
+        return url if url is not None and allowed_target(url) else None
+    raise ApprovalUnavailable("Approval lookup failed.")
 
 
 class ApprovalService:
@@ -47,6 +55,12 @@ class ApprovalService:
         self.session = session
         self.monitors = MonitorRepository(session)
         self.grants = ApprovalRepository(session)
+
+    async def granted(self, monitor_id: int, version: int, url: str) -> bool:
+        """Stored grant independent of lifecycle. Caller holds the monitor lock."""
+        _validate_ids(monitor_id, version)
+        grant = await self.grants.get(monitor_id, version)
+        return grant is not None and grant.revoked_at is None and grant.url_snapshot == url
 
     async def approve(self, monitor_id: int, url_version: int) -> bool:
         """Grant the exact active version. Return whether state changed."""
@@ -63,9 +77,9 @@ class ApprovalService:
         try:
             monitor = await self.monitors.get_for_update(monitor_id)
             if monitor is None or monitor.url_version != version:
-                raise ValueError("Missing monitor or stale URL version.")
-            if approve and (monitor.lifecycle != "active" or not _allowed(monitor.url)):
-                raise ValueError("Target cannot be approved.")
+                raise ApprovalConflict("Missing monitor or stale URL version.")
+            if approve and (monitor.lifecycle != "active" or not allowed_target(monitor.url)):
+                raise ApprovalConflict("Target cannot be approved.")
 
             grant = await self.grants.get(monitor_id, version)
             now = datetime.now(UTC)
@@ -88,4 +102,4 @@ class ApprovalService:
             return True
         except SQLAlchemyError:
             pass
-        raise RuntimeError("Approval change failed.")
+        raise ApprovalUnavailable("Approval change failed.")

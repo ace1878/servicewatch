@@ -4,7 +4,7 @@ A web service and API monitoring platform for tracking availability, response ti
 
 ## 현재 개발 상태
 
-v1.0.0을 향한 초기 개발 단계입니다. FastAPI에서 생존 상태 API와 개발·테스트용 모니터링 조회 API를 제공합니다. 생존 상태 API는 프로세스가 HTTP 요청에 응답할 수 있는지만 확인합니다. FastAPI에서 반복 검사를 명시적으로 켤 수 있습니다. 기본값은 꺼짐입니다.
+v1.0.0을 향한 초기 개발 단계입니다. FastAPI에서 생존 상태 API와 개발·테스트용 관리자 모니터링 API를 제공합니다. 생존 상태 API는 프로세스가 HTTP 요청에 응답할 수 있는지만 확인합니다. FastAPI에서 반복 검사를 명시적으로 켤 수 있습니다. 기본값은 꺼짐입니다.
 
 ## 설치
 
@@ -29,6 +29,7 @@ py -3.14 -m venv .venv
 | `SERVICEWATCH_ENV` | `development` | `development`, `test`, `production` |
 | `SERVICEWATCH_LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL` |
 | `SERVICEWATCH_DATABASE_URL` | `None` | 호스트와 데이터베이스 이름이 있는 PostgreSQL URL |
+| `SERVICEWATCH_ADMIN_TOKEN` | 미설정 | 관리자 전용 비밀값. 미설정 시 접근 거부 |
 | `SERVICEWATCH_MONITORING_ENABLED` | `false` | 지정한 단일 프로세스에서만 `true`로 설정 |
 | `SERVICEWATCH_MONITORING_POLL_SECONDS` | `5` | 한 묶음 처리 후 대기할 초, 1~300 사이의 유한한 수 |
 
@@ -97,7 +98,7 @@ $env:SERVICEWATCH_DATABASE_URL = 'postgresql://demo_user:demo_password@db.exampl
 
 - `monitor_url_versions`는 대상별 URL 이력입니다. 기본키는 `(monitor_id, version)`입니다. 현재 대상과 과거 검사·장애가 주소까지 일치하는 버전을 참조하도록 `(monitor_id, version, url)`에도 UNIQUE를 둡니다. 같은 URL은 다른 버전에서 다시 쓸 수 있습니다. DB 트리거가 버전 이력의 UPDATE·DELETE·TRUNCATE를 거부합니다. 정리 정책은 별도 마이그레이션에서 다룹니다.
 
-한 대상에 검사와 장애 이력이 각각 여러 건 연결됩니다. 이력이 연결된 대상은 외래키로 직접 삭제를 제한합니다. 보관 기능은 후속 작업입니다. 시간은 UTC 기준의 시간대 포함 값으로 전달합니다. PostgreSQL `timestamptz`는 절대 시점을 보존하며 표시 오프셋은 세션 시간대에 따라 달라질 수 있습니다. `updated_at`은 SQLAlchemy UPDATE에서 갱신되며 직접 SQL 작성자는 값을 명시해야 합니다.
+한 대상에 검사와 장애 이력이 각각 여러 건 연결됩니다. 이력이 연결된 대상은 외래키로 직접 삭제를 제한합니다. 보관 후에는 복원하거나 영구 삭제할 수 없습니다. 시간은 UTC 기준의 시간대 포함 값으로 전달합니다. PostgreSQL `timestamptz`는 절대 시점을 보존하며 표시 오프셋은 세션 시간대에 따라 달라질 수 있습니다. `updated_at`은 SQLAlchemy UPDATE에서 갱신되며 직접 SQL 작성자는 값을 명시해야 합니다.
 
 URL 버전은 대상 주소의 버전을, 설정 세대는 검사 유효 범위를 구분합니다. `(monitor_id, config_generation, scheduled_at)`은 동일 예약의 중복 결과를 막습니다. 활성 대상 등록 수 제한과 보존 배치는 후속 범위입니다. 진단 로그에 URL·인증정보·응답 본문·전체 헤더를 남기지 마세요.
 
@@ -195,9 +196,19 @@ curl.exe -i http://127.0.0.1:8000/health/live
 
 응답은 HTTP 200, `Content-Type: application/json`, 본문 `{"status":"ok"}`입니다. OpenAPI 명세는 `http://127.0.0.1:8000/openapi.json`, 대화형 문서는 `http://127.0.0.1:8000/docs`에서 확인합니다. 서버 터미널에서 Ctrl+C를 누르면 종료됩니다.
 
-## 읽기 전용 모니터링 API
+## 관리자 모니터링 API
 
-**development와 test 전용입니다.** 인증·권한 검사가 없으므로 서버는 위 명령대로 루프백에만 바인딩하고 합성 URL과 데이터만 사용하세요. 운영 대상 주소나 비밀값을 넣지 마세요. `production` 또는 신뢰할 수 있는 앱 설정이 없는 경우 DB 접근 전에 404로 차단합니다. 이 임시 제한은 향후 인증·권한 정책으로 교체합니다. `/health/live`는 별도로 동작합니다. `/docs`와 `/openapi.json`은 데이터 조회 없이 열리며 운영 문서 접근 정책은 후속 범위입니다.
+**development와 test 전용입니다.** `production` 또는 신뢰할 수 있는 앱 설정이 없는 경우 기존과 같이 404로 차단합니다. 조회와 변경 모두 DB 접근 전에 단일 관리자 토큰을 검사합니다. `/health/live`와 문서 경로는 공개되며 운영 환경에서는 프록시에서 문서 접근도 제한하세요.
+
+서버 시작 전 신뢰하는 로컬 PowerShell에서 32바이트(256비트)의 난수를 생성합니다. 토큰을 화면에 출력하지 마세요.
+
+```powershell
+$env:SERVICEWATCH_ADMIN_TOKEN = & .\.venv\Scripts\python.exe -c "import secrets; print(secrets.token_hex(32))"
+```
+
+- 소문자 16진수 64자만 허용합니다. 서로 다른 문자가 12개 미만이거나 앞뒤 절반이 같으면 시작을 거부합니다. 형식 검사는 난수 품질을 증명하지 않습니다. 미설정 시 모든 관리 요청을 거부합니다.
+- HTTPS 또는 신뢰하는 루프백에서만 사용하세요. 서버와 신뢰하는 관리 클라이언트에만 비밀 관리 도구로 전달하고 Git, URL, 브라우저 번들, 요청 본문, 쿠키, 명령줄 인자, 공개 파일에 넣지 마세요. 프록시는 중복 인증 헤더를 거부하고 인증 헤더·쿼리·본문과 민감한 응답을 접근 기록과 추적에서 제외해야 합니다.
+- 공유 토큰 하나로 모든 관리 기능을 허용합니다. 개인별 감사·역할 분리가 없습니다. 교체 시 새 난수를 안전하게 배포하고 모든 서버를 재시작한 뒤 이전 값을 폐기합니다. 기존 프로세스는 종료 전까지 이전 값을 인정합니다.
 
 | GET 경로 | 조회 기준과 정렬 |
 | --- | --- |
@@ -211,17 +222,27 @@ curl.exe -i http://127.0.0.1:8000/health/live
 
 검사·장애 이력은 기본적으로 모든 URL 버전을 포함합니다. 선택 필터는 `url_version`(1~2147483647), `start`, `end`입니다. 시간대를 명시한 ISO 8601 시각으로 시작 포함·종료 제외 `[start, end)`를 조회하며 각 경계는 생략할 수 있습니다. 양쪽을 지정하면 시작이 더 빨라야 합니다. 응답은 UTC(`Z`)이며 미확정 시각은 null입니다. 장애 구간 겹침·통계는 계산하지 않습니다.
 
-전용 DB에 리비전 `0005`를 적용한 뒤 위 서버를 실행하세요. 다음은 합성 대상 ID 1을 가정한 예시입니다.
+전용 DB에 리비전 `0005`를 적용한 뒤 위 서버를 실행하세요. 다음 예시는 같은 신뢰 환경에서 합성 대상을 등록하고 반환된 ID를 사용합니다.
 
 ```powershell
-curl.exe "http://127.0.0.1:8000/api/v1/monitors?limit=10&offset=0&include_archived=true"
-curl.exe "http://127.0.0.1:8000/api/v1/monitors/1"
-curl.exe "http://127.0.0.1:8000/api/v1/monitors/1/url-versions"
-curl.exe "http://127.0.0.1:8000/api/v1/monitors/1/check-results?url_version=1&start=2026-01-01T00:00:00Z&end=2026-01-02T00:00:00Z"
-curl.exe "http://127.0.0.1:8000/api/v1/monitors/1/incidents"
+$h = @{Authorization = "Bearer $env:SERVICEWATCH_ADMIN_TOKEN"}
+$base = 'http://127.0.0.1:8000/api/v1/monitors'
+Invoke-RestMethod -Headers $h -Uri $base
+$m = Invoke-RestMethod -Headers $h -Method Post -Uri $base -ContentType application/json -Body '{"name":"Example","url":"https://monitor.example.invalid/"}'
+$uri = "$base/$($m.id)"
+Invoke-RestMethod -Headers $h -Uri "$uri/url-versions"
+Invoke-RestMethod -Headers $h -Uri "$uri/approval"
+# 저장된 전체 URL과 버전을 독립적으로 확인한 후에만 승인하세요.
+$grant = @{url_version=$m.url_version; approved=$true}
+Invoke-RestMethod -Headers $h -Method Put -Uri "$uri/approval" -ContentType application/json -Body ($grant | ConvertTo-Json)
+$grant.approved = $false
+Invoke-RestMethod -Headers $h -Method Put -Uri "$uri/approval" -ContentType application/json -Body ($grant | ConvertTo-Json)
 ```
 
-오류는 `detail` 문자열로 반환합니다. 잘못된 입력은 400, 없는 대상은 404, DB 미설정·작업 실패는 503, 예상하지 못한 내부 오류는 500입니다. 관리자 인증과 승인 관리 API, 쓰기 API와 알림은 아직 제공하지 않습니다. 외부 공개 전 인증과 배포 계층 로그 정책도 필요합니다.
+- 등록 POST는 201을 반환합니다. 이름은 공백만으로 구성되지 않은 출력 가능 문자 1~200자, 검사 간격은 정수 30~2147483647초(기본 60)입니다. 등록과 URL 변경에는 기존 구문·IP 정책을 적용하며 DNS 조회나 자동 승인은 없습니다.
+- 대상별 PUT 예시로 `/configuration`은 `{"name":"Example","interval_seconds":120}`, `/url`은 `{"url":"https://status.example.invalid/"}`, `/lifecycle`은 `{"lifecycle":"paused"}`를 받습니다. 추가 필드는 거부합니다. 실제 변경마다 세대를 올립니다. 간격 변경과 재개(`active`) 시 활성 대상을 즉시 예약하며 중지는 예약을 비웁니다. 보관(`archived`)은 최종 상태이며 열린 장애를 닫습니다. 중지와 재개는 기존 판정과 장애를 유지합니다.
+- `/approval` GET과 PUT은 현재 `url_version`, 저장된 승인 `approved`, 실제 적용 여부 `effective`를 반환합니다. 중지·보관 중에는 승인할 수 없지만 철회할 수 있습니다. 같은 버전에서 철회 후 재승인하면 진행 중이던 결과가 반영될 수 있습니다. A→B→A도 새 승인 대상입니다.
+- 변경은 대상 행을 먼저 잠그고 성공 응답 전에 커밋합니다. 입력 오류 400, 인증 누락·실패 401(Bearer), 대상 없음 404, 상태·버전 충돌 409, DB 장애 503, 내부 오류 500입니다. 워커는 기본 비활성이며 한 프로세스에서만 켜세요. 배포 전 송신 통제와 로그 보호를 별도로 검증하세요.
 
 ## HTTP 검사 엔진 코어
 
@@ -282,7 +303,7 @@ $env:SERVICEWATCH_MONITORING_POLL_SECONDS = '5'
 - 첫 성공으로 정상, 3회 연속 실패로 장애를 열고 2회 연속 성공으로 복구합니다. 반대 횟수는 초기화합니다. 정책 거부·승인 누락·철회·불일치는 `blocked`로 처리합니다. `blocked`와 `missed`는 연속 횟수와 마지막 유효 검사 시각, 장애 상태를 바꾸지 않습니다.
 - 잘못된 모니터 URL은 `invalid`로 반환합니다. 최초 조회와 결과 반영 전 재조회에서 승인 제공자가 잘못된 형식의 값이나 URL을 반환하면 민감한 값을 제외한 내부 오류를 전파합니다. 두 경우 모두 결과를 기록하지 않습니다. 외부 취소도 전파합니다. 취소·오류·비정상 종료 시 이미 획득한 예약을 자동 재실행하지 않으므로 기록 공백이 남을 수 있습니다.
 - 종료 시 `await dispatcher.aclose()`로 접수를 멈추고 대기 작업을 취소한 뒤 진행 중인 작업을 기다리고 리졸버를 닫습니다. DNS 실행기는 미완료 4건, 예약 검사 전용 TLS 신뢰 저장소 로딩은 실행 한도만큼만 제출합니다. 호출자 취소로 실행 중인 작업의 자리가 반환되지 않습니다. 네이티브 호출은 강제 종료할 수 없으므로 실행기 종료가 지연될 수 있습니다.
-- 출시 전 관리자 인증·권한 검사와 승인 변경 절차, 단일 소유자 운영·장애 복구, 누락 구간 기록, 알림, 배포망 송신 통제와 플랫폼별 리졸버 검증이 필요합니다. 실행기를 자동 교체하지 마세요. 여러 프로세스의 중복 송신 방지나 종단 간 SSRF 방어를 보장하지 않습니다.
+- 출시 전 개인별 권한 검사와 승인 변경 감사, 단일 소유자 운영·장애 복구, 누락 구간 기록, 알림, 배포망 송신 통제와 플랫폼별 리졸버 검증이 필요합니다. 실행기를 자동 교체하지 마세요. 여러 프로세스의 중복 송신 방지나 종단 간 SSRF 방어를 보장하지 않습니다.
 
 `tests/test_dispatcher.py`는 합성 DNS와 격리된 TLS로 검증합니다. 아래 PostgreSQL 명령은 두 URL 형식에서 각각 실행해 별도 임시 DB의 행 잠금 경쟁, 중복 방지, URL 변경과 롤백을 확인합니다.
 
@@ -366,7 +387,7 @@ snapshot = await validate_destination(
 - 주소군·형식·프로토콜·포트가 다르거나 IPv6 흐름·범위 ID가 0이 아니면 거부합니다. 빈 결과와 잘못된 응답은 `dns_error`입니다. 금지 주소가 하나라도 있으면 전체를 정책 위반으로 거부합니다. 모든 주소 검증 후 중복을 제거하고 IPv4, IPv6 순으로 각 주소군의 반환 순서를 유지해 첫 주소 하나만 사용합니다. 실패 시 다른 주소로 연결하지 않습니다.
 - 같은 스냅샷과 숫자 IP를 기존 HTTP 전송 계층에 넘깁니다. 재조회 없이 해당 IP와 포트로만 연결하고 실제 피어를 대조합니다. TLS 인증서 검증·DNS 이름 SNI와 HTTP Host에는 원래 대상의 신원을 유지합니다. URL 검증부터 조회 대기·연결·응답 헤더·닫기까지 하나의 `loop.time()` 절대 기한을 사용하며 활성 검사 기한이 더 이르면 이를 따릅니다. 시간 초과는 `timeout`, 외부 취소는 그대로 전파합니다. 예상 밖의 조회 오류는 진단 정보를 숨긴 `RuntimeError`로 구별합니다.
 - 인스턴스별 전용 실행기의 스레드와 제출 후 미완료 작업은 각각 기본 4개(`capacity`)까지입니다. 제출 전에 자리를 확보하고 취소·만료 후에도 실제 작업 종료 또는 실행 전 취소 확인까지 유지합니다. 늦은 결과로 연결하지 않습니다. 닫으면 대기자를 깨우고 새 작업을 거부하며 대기열을 취소합니다. 실행 중인 OS 호출은 강제 종료할 수 없어 프로세스 종료가 지연될 수 있습니다.
-- `.\.venv\Scripts\python.exe -m pytest -W error tests/test_resolver.py tests/test_secure_transport.py`는 합성 조회와 격리된 루프백 TLS로 검증합니다. 관리자 인증, 배포망 송신 통제 및 종단 간 SSRF 검증은 남아 있습니다.
+- `.\.venv\Scripts\python.exe -m pytest -W error tests/test_resolver.py tests/test_secure_transport.py`는 합성 조회와 격리된 루프백 TLS로 검증합니다. 개인별 관리자 인증, 배포망 송신 통제 및 종단 간 SSRF 검증은 남아 있습니다.
 
 ## 테스트
 

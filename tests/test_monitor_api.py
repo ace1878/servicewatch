@@ -1,9 +1,10 @@
 from datetime import UTC, datetime, timedelta, timezone
+from secrets import token_hex
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
-from fastapi.testclient import TestClient
+from fastapi.testclient import TestClient as Client
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -31,6 +32,18 @@ def monitor(lifecycle="active"):
     )
     row.private = MARKER
     return row
+
+
+TOKEN = token_hex(32)
+
+
+@pytest.fixture(autouse=True)
+def authenticated(monkeypatch):
+    monkeypatch.setenv("SERVICEWATCH_ADMIN_TOKEN", TOKEN)
+
+
+def TestClient(application):
+    return Client(application, headers={"Authorization": "Bearer " + TOKEN})
 
 
 @pytest.fixture
@@ -191,7 +204,8 @@ def test_only_get_is_available(api):
     client, _ = api
     for path in PATHS:
         for method in ("POST", "PUT", "PATCH", "DELETE"):
-            assert client.request(method, ROOT + path).status_code == 405
+            expected = 400 if method == "POST" and path == "" else 405
+            assert client.request(method, ROOT + path).status_code == expected
 
 
 def test_openapi_contract_without_database(monkeypatch):
@@ -201,11 +215,16 @@ def test_openapi_contract_without_database(monkeypatch):
         paths = client.get("/openapi.json").json()["paths"]
         build.assert_not_called()
     assert "/health/live" in paths
-    assert {p for p in paths if p.startswith("/api/")} == {ROOT + p.replace("/1", "/{monitor_id}") for p in PATHS}
+    original = {ROOT + p.replace("/1", "/{monitor_id}") for p in PATHS}
+    additions = {ROOT + "/{monitor_id}/" + part for part in ("configuration", "url", "lifecycle", "approval")}
+    assert {p for p in paths if p.startswith("/api/")} == original | additions
     for path, methods in paths.items():
         if path == "/health/live":
             continue
-        assert set(methods) == {"get"}
+        if path in additions:
+            assert set(methods) == ({"get", "put"} if path.endswith("/approval") else {"put"})
+            continue
+        assert set(methods) == ({"get", "post"} if path == ROOT else {"get"})
         operation = methods["get"]
         responses = operation["responses"]
         assert {"200", "400", "404", "503", "500"} <= responses.keys() and "422" not in responses

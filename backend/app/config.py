@@ -2,7 +2,7 @@ import re
 from typing import Literal
 from urllib.parse import parse_qsl
 
-from pydantic import PostgresDsn, SecretStr, ValidationError, ValidatorFunctionWrapHandler, field_validator
+from pydantic import Field, PostgresDsn, SecretStr, ValidationError, ValidatorFunctionWrapHandler, field_validator
 from pydantic_core import PydanticCustomError
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -61,8 +61,24 @@ class Settings(BaseSettings):
     env: Literal["development", "test", "production"] = "development"
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
     database_url: SecretStr | None = None
+    admin_token: SecretStr | None = Field(default=None, exclude=True, repr=False)
     monitoring_enabled: bool = False
     monitoring_poll_seconds: float = 5.0
+
+    @field_validator("admin_token", mode="before")
+    @classmethod
+    def validate_admin_token(cls, value: object) -> SecretStr | None:
+        if value is None:
+            return None
+        if (type(value) is str and re.fullmatch("[0-9a-f]{64}", value)
+                and len(set(value)) >= 12 and value[:32] != value[32:]):
+            return SecretStr(value)
+        raise ValidationError.from_exception_data(
+            cls.__name__,
+            [{"type": PydanticCustomError("admin_token", "Invalid administrator configuration"),
+              "loc": (), "input": "[redacted]"}],
+            hide_input=True,
+        )
 
     @field_validator("monitoring_poll_seconds", mode="before")
     @classmethod
