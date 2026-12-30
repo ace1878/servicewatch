@@ -219,6 +219,9 @@ def test_openapi_contract_without_database(monkeypatch):
     additions = {ROOT + "/{monitor_id}/" + part for part in ("configuration", "url", "lifecycle", "approval")}
     assert {p for p in paths if p.startswith("/api/")} == original | additions
     for path, methods in paths.items():
+        if path == "/health/ready":
+            assert set(methods) == {"get"} and "503" in methods["get"]["responses"]
+            continue
         if path == "/health/live":
             continue
         if path in additions:

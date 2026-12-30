@@ -24,6 +24,7 @@ from backend.app.services.dispatcher import Dispatcher
 from backend.app.services.monitors import MonitorService
 from backend.app.services.worker import MonitoringWorker
 from admin_scenarios import verify_admin
+from lifecycle_scenarios import verify_lifecycle
 from approval_scenarios import verify_approvals
 from test_database_integration import local_database_url, managed_engine, run_integration
 from test_http_transport import OK, Script
@@ -61,6 +62,8 @@ def test_atomic_monitoring(local_database_url, tmp_path, monkeypatch):
                     async with engine.connect() as current:
                         assert await current.scalar(text("SELECT current_database()")) == name
                         assert await current.scalar(text("SELECT version_num FROM alembic_version")) == "0005"
+                    async with asyncio.timeout(30):
+                        await verify_lifecycle(isolated, monkeypatch)
                     async with asyncio.timeout(45):
                         await exercise(engine, monkeypatch)
                     async with asyncio.timeout(30):

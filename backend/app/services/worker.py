@@ -27,6 +27,12 @@ class MonitoringWorker:
         self._dispatcher: Dispatcher | None = None
 
     @property
+    def running(self) -> bool:
+        task = self._task
+        return (task is not None and not task.done() and not task.cancelling()
+                and not self._stop.is_set() and not self._failed)
+
+    @property
     def released(self) -> bool:
         return self._dispatcher is None
 
