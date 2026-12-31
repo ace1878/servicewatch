@@ -1,0 +1,115 @@
+* { box-sizing:border-box; scrollbar-width:thin; scrollbar-color:#41516a transparent }
+:root {
+  font:14px/1.45 "Segoe UI",system-ui,sans-serif;
+  color:#f2f5fc;
+  --edge:#283242;
+  --muted:#a3b1c7;
+  --blue:#78acff;
+  --green:#4edbb0;
+  --red:#ff818e;
+  --gold:#f5bd66;
+  font-variant-numeric:tabular-nums;
+}
+.wrap { width:min(1280px,92%); margin:auto }
+header { background:#101620; border-bottom:1px solid var(--edge); position:sticky; top:0; z-index:2 }
+html { scroll-padding-top:74px }
+header .wrap { height:68px }
+.line,.brand,.stat,.tabs,label,i,.item { display:flex; align-items:center; gap:12px }
+.line { justify-content:space-between }
+.brand { font-weight:700; font-size:20px; letter-spacing:-.6px }
+i { justify-content:center; border-radius:10px; width:34px; height:34px; background:#316ff1; flex:none }
+.demo,.pill { border-radius:18px; font-weight:600; font-size:12px; padding:5px 11px }
+.demo { color:#a7c7ff; background:#182842; border:1px solid #294673 }
+.demo:before,.pill:before,.history td b:before {
+  content:""; display:inline-block; width:7px; height:7px; border-radius:50%; margin-right:7px; background:currentColor;
+}
+h1,h2,h3,p,dl,dd { margin:0 }
+h1 { font-size:28px; letter-spacing:-.9px; margin:28px 0 21px }
+h2 { font-size:21px; letter-spacing:-.45px }
+h3 { font-size:17px }
+h3 span,.tabs span { padding:2px 7px; border-radius:7px; margin-left:4px; font-size:12px; background:#253145; color:#c8d4e9 }
+.stats,.layout,dl { display:grid; gap:16px; grid-template-columns:repeat(4,minmax(0,1fr)) }
+.layout { grid-template-columns:minmax(0,2fr) minmax(0,3fr); margin:22px 0 50px; align-items:start; gap:22px }
+.panel { border:1px solid var(--edge); border-radius:14px; background:#131a26; overflow:hidden }
+.stat { padding:20px 22px; gap:16px; color:var(--muted); font-weight:500 }
+.stat strong { display:block; font-size:30px; line-height:1.2; color:#fff; margin-top:3px }
+.stat i { height:44px; width:44px; border-radius:12px }
+.total i,.chart strong { color:var(--blue) }
+.ok i,.up,.Operational,.success { color:var(--green) }
+.alert i,.down,.Outage,.failure { color:var(--red) }
+.idle i,.Other,.unknown,.blocked,.missed { color:var(--gold) }
+.stat i,.pill { background:color-mix(in srgb,currentColor 11%,transparent) }
+.tools,.pad { padding:21px 24px }
+.tools .line { margin-top:16px }
+button,input,select { color:inherit; font:inherit; cursor:pointer; background:none; border:none }
+button:focus-visible,select:focus-visible,label:focus-within { outline:2px solid #99c6ff; outline-offset:-3px }
+label,select,[role=alert] button { border:1px solid #334055; border-radius:8px; padding:0 11px; height:38px; font-size:13px; background:#0e1520 }
+label { flex:1; min-width:0; gap:8px; color:var(--muted) }
+label svg { flex:none; width:17px }
+input { width:100%; min-width:0; cursor:text; outline:none; color:white }
+input::placeholder { color:#97a7be }
+select { max-width:46% }
+.item { text-align:left; padding:17px 22px; width:100%; border-top:1px solid var(--edge) }
+.item:hover { background:#192333 }
+.item[aria-pressed=true] { background:#192c49; box-shadow:inset 3px 0 #5498ff }
+.item i { width:9px; height:9px; background:currentColor }
+.item span { min-width:0 }
+.item span:last-child { margin-left:auto; text-align:right; flex:none; font-size:12px; font-weight:600; text-transform:capitalize }
+.item b,.item small { display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+.item small { margin-top:4px; text-transform:none }
+.item .meta:first-letter { text-transform:uppercase }
+.list { max-height:860px; overflow:auto }
+.tools { position:sticky; top:0; background:#131a26; z-index:1 }
+.item { scroll-margin-top:116px }
+small,p,dt,th,.tabs button,.history { color:var(--muted); font-weight:400 }
+small,dt,th,.axis,.ticks { font-size:12px }
+.detail,.history { overflow-wrap:anywhere }
+.url { margin:4px 0 20px; font-size:13px }
+dl { grid-template-columns:1fr 1fr 1fr 1.6fr; gap:8px }
+dd,.history b { text-transform:capitalize; font-weight:500 }
+dd { margin-top:4px; font-size:13px }
+.pad + .pad,.tabs,td { border-top:1px solid var(--edge) }
+.chart strong { font-size:17px }
+.plot { position:relative; margin:23px 9px 30px 36px; height:155px; color:var(--muted) }
+.plot svg { position:relative; width:100%; height:100%; overflow:visible; display:block }
+.axis { position:absolute; left:-36px; width:100%; transform:translateY(-50%) }
+.axis:after { content:""; position:absolute; left:36px; width:100%; top:50%; border-top:1px dashed #303c50 }
+.ticks { display:flex; justify-content:space-between; margin-top:10px }
+.tabs { padding:0 22px; gap:24px; border-bottom:1px solid var(--edge) }
+.tabs button { padding:15px 0; font-weight:600; border-bottom:2px solid transparent }
+.tabs button[aria-pressed=true] { color:var(--blue); border-color:currentColor }
+.history { max-height:300px; overflow:auto }
+.history p,.list p,article { padding:20px }
+.history article p { padding:4px 0 }
+table { width:100%; border-spacing:0; text-align:left; font-size:13px; table-layout:fixed }
+td,th { padding:10px 5px }
+td:first-child,th:first-child { width:31%; padding-left:22px }
+td:nth-child(3),th:nth-child(3) { width:15% }
+td:last-child,th:last-child { text-align:right; padding-right:22px }
+td small { display:block }
+th { background:#101722; position:sticky; top:0 }
+@media(max-width:1050px) {
+  .stat { padding:14px; gap:9px; font-size:12px }
+  .stat i { height:32px; width:32px }
+  .layout { grid-template-columns:minmax(0,1fr) }
+  .list { max-height:340px; overflow:auto }
+  .item { padding-block:10px }
+}
+@media(max-width:740px) {
+  .stats,dl { grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px }
+  .stat { padding:12px 9px }
+  .stat strong { font-size:24px }
+  .tools,.pad,.item { padding:14px }
+  .item,.line { gap:8px }
+  .tabs { padding:0 12px; gap:15px }
+  h1 { font-size:23px; margin:18px 0 }
+  .layout { margin-top:14px; gap:14px }
+  .plot { height:120px }
+  .tools label { padding:0 8px; gap:4px }
+  .tools select { padding:0 5px; width:44% }
+  table,th { font-size:11px }
+  td:first-child,th:first-child { width:26%; padding-left:8px }
+  td:last-child,th:last-child { padding-right:8px }
+  .pill { flex:none }
+  .item { scroll-margin-top:112px }
+}
